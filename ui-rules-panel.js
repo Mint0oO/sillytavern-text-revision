@@ -2,7 +2,7 @@
 import { escapeHTML as esc, inlineHTML, validateRule, newId } from './engine.js';
 import { clone } from './controller.js';
 import { createRuleDraft, simpleRule } from './rule-editor.js';
-import { renderRulesView } from './rules-view.js';
+import { renderRulesView, renderRulesList } from './rules-view.js';
 import { renderRuleForm } from './rule-form.js';
 import { scanPrepared } from './scanner.js';
 import { stringifyRuleSet, parseRuleSet, applyRuleSet, MAX_RULE_SET_BYTES } from './rule-transfer.js';
@@ -52,11 +52,11 @@ export function ruleStore(ui, scope = activeRuleScope(ui)) {
   };
 }
 
-export function renderRulesPanel(ui) {
+function rulesViewArgs(ui) {
   const settings = ui.c.settings();
   const store = ruleStore(ui);
   ui.expandedBodyMirrorGroups ??= new Set();
-  ui.body(renderRulesView(store.rules, store.filters, settings.ruleExecution, { active: ui.ruleDeleteMode, selectedIds: ui.ruleDeleteIds }, {
+  return [store.rules, store.filters, settings.ruleExecution, { active: ui.ruleDeleteMode, selectedIds: ui.ruleDeleteIds }, {
     ...settings,
     mode: store.scope,
     ruleGroups: store.groups,
@@ -66,11 +66,24 @@ export function renderRulesPanel(ui) {
     bodyRules: settings.rules,
     bodyRuleGroups: settings.ruleGroups,
     bodyUngroupedEnabled: settings.ungroupedEnabled !== false,
-  }));
+  }];
+}
+
+export function renderRulesPanel(ui) {
+  ui.body(renderRulesView(...rulesViewArgs(ui)));
   if (ui.ruleDeleteMode) {
     const count = ui.ruleDeleteIds.size;
     ui.dialog.querySelector('.tr-foot').innerHTML = `<span class="tr-meta">${count ? `已选择 ${count} 条规则` : '请选择一条或多条规则'}</span><div>${button('取消', 'data-action="cancel-rule-delete"')}${button(`确定删除${count ? ` ${count}` : ''}`, `data-action="confirm-rule-delete" ${count ? '' : 'disabled'}`)}</div>`;
   }
+}
+
+export function refreshRulesList(ui) {
+  const list = ui.dialog.querySelector?.('.tr-rules-list');
+  if (!list) { ui.render(); return; }
+  list.innerHTML = renderRulesList(...rulesViewArgs(ui));
+  const clear = ui.dialog.querySelector?.('[data-action="clear-rule-search"]');
+  if (clear) clear.disabled = !ruleStore(ui).filters.search;
+  ui.updateBusyControls?.();
 }
 
 export function exportRules(ui) {
@@ -316,13 +329,14 @@ export async function handleRulesClick(ui, data, b) {
   }
 }
 
-export function handleRulesInput(ui, el) {
+export function handleRulesInput(ui, el, event) {
   if (el.dataset.ruleFilter) {
-    const key = el.dataset.ruleFilter, position = el.selectionStart;
+    if (event?.type === 'input' && event.isComposing) return true;
+    const key = el.dataset.ruleFilter;
     const filters = ui.screen === 'character-rules' ? (ui.characterRuleFilters ??= { search: '' }) : ui.ruleFilters;
-    filters[key] = el.value; ui.render();
-    const input = ui.dialog.querySelector(`[data-rule-filter="${key}"]`); input?.focus();
-    if (key === 'search') input.setSelectionRange(position, position);
+    if (event?.type === 'change' && filters[key] === el.value) return true;
+    filters[key] = el.value;
+    refreshRulesList(ui);
     return true;
   }
   if (el.dataset.ruleField) {
@@ -334,7 +348,7 @@ export function handleRulesInput(ui, el) {
   return false;
 }
 
-export async function handleRulesChange(ui, el) {
+export async function handleRulesChange(ui, el, event) {
   if (el.id === 'tr-rule-import-file') {
     const file = el.files?.[0];
     el.value = '';
@@ -342,7 +356,7 @@ export async function handleRulesChange(ui, el) {
     return true;
   }
   if (el.dataset.ruleField || el.dataset.ruleFilter) {
-    handleRulesInput(ui, el);
+    handleRulesInput(ui, el, event);
     return true;
   }
   if (el.dataset.charIncludeBody !== undefined) {

@@ -117,6 +117,56 @@ test('clearing search restores all rules without changing delete selections', as
   assert.deepEqual([...selection], ['keep']);
 });
 
+test('rules search updates only the list container and does not interrupt IME composition', () => {
+  const rules = [
+    { id: 'one', kind: 'regex', find: '极其', values: [], action: 'delete', enabled: true },
+    { id: 'two', kind: 'regex', find: '猛地', values: [], action: 'delete', enabled: true },
+  ];
+  const list = { innerHTML: '' };
+  const clearBtn = { disabled: true };
+  let fullRenders = 0;
+  const ui = Object.assign(Object.create(RevisionUI.prototype), {
+    screen: 'rules',
+    ruleFilters: { search: '' },
+    ruleDeleteMode: false,
+    ruleDeleteIds: new Set(),
+    collapsedRuleGroups: new Set(),
+    expandedBodyMirrorGroups: new Set(),
+    c: { busy: false, settings: () => ({ rules, ruleGroups: [], ruleExecution: 'review', ungroupedEnabled: true }) },
+    render() { fullRenders++; },
+    updateBusyControls() {},
+    dialog: {
+      querySelector(selector) {
+        if (selector === '.tr-rules-list') return list;
+        if (selector === '[data-action="clear-rule-search"]') return clearBtn;
+        return null;
+      },
+    },
+  });
+  const inputEl = { dataset: { ruleFilter: 'search' }, value: 'j' };
+  ui.input({ type: 'input', isComposing: true, target: inputEl });
+  assert.equal(fullRenders, 0);
+  assert.equal(ui.ruleFilters.search, '');
+  assert.equal(list.innerHTML, '');
+  assert.equal(clearBtn.disabled, true);
+
+  inputEl.value = '极其';
+  ui.input({ type: 'compositionend', target: inputEl });
+  assert.equal(fullRenders, 0);
+  assert.equal(ui.ruleFilters.search, '极其');
+  assert.match(list.innerHTML, /极其/);
+  assert.doesNotMatch(list.innerHTML, /猛地/);
+  assert.equal(clearBtn.disabled, false);
+
+  inputEl.value = '';
+  ui.input({ type: 'input', isComposing: false, target: inputEl });
+  assert.equal(fullRenders, 0);
+  assert.equal(ui.ruleFilters.search, '');
+  assert.match(list.innerHTML, /极其/);
+  assert.match(list.innerHTML, /猛地/);
+  assert.equal(clearBtn.disabled, true);
+});
+
 test('compact logs group changed text, escape markup and preserve the stored originals', () => {
   const log = [
     { before: '他极其冷漠。', after: '他冷漠。', rule: 'very-long-regex', automatic: false },

@@ -88,7 +88,7 @@ export function ruleExecutionStatus(execution, { enabled = true, autoScan = true
   return execution === 'auto' ? '自动检测并应用' : '自动检测，人工审查';
 }
 
-export function renderRulesView(all, f, execution = 'review', deletion = {}, settings = {}) {
+export function renderRulesList(all, f, execution = 'review', deletion = {}, settings = {}) {
   const isCharacterMode = settings.mode === 'character';
   const searchTerm = (f.search ?? '').toLowerCase();
   const matchesSearch = r => !searchTerm || [r.find, ...(r.values ?? [])].join(' ').toLowerCase().includes(searchTerm);
@@ -115,12 +115,6 @@ export function renderRulesView(all, f, execution = 'review', deletion = {}, set
     return `<section class="tr-rule-section ${selected ? 'tr-rule-delete-selected' : ''}"><div class="tr-rule-row">${button(`<span class="tr-rule-find" title="${esc(r.find)}">${esc(visibleFind)}</span><span class="tr-meta">${deleteMode ? (selected ? '已选择' : '选择') : `${priority} · ${override}${action} ›`}</span>`, rowAction)}${rowControl}</div></section>`;
   };
   const unsupported = rules.filter(isLegacyRule);
-  const executionStatus = isCharacterMode
-    ? `<div class="tr-execution-status"><span>角色检测仅手动触发并人工审查</span></div>`
-    : `<div class="tr-execution-status"><span>${ruleExecutionStatus(execution, settings)}</span><span class="tr-execution-hint" aria-hidden="true">可前往设置修改</span></div>`;
-  const ruleTools = deleteMode
-    ? ''
-    : `${button('删除', `data-action="begin-rule-delete" ${all.length ? '' : 'disabled'}`)}${button('新增', 'data-action="new-rule"')}${hostIcon('file-import', '导入 JSON 规则集', 'import-rules')}${unsupported.length ? button('备份旧规则', 'data-action="export-rules-raw"') : hostIcon('file-export', '导出 JSON 规则集', 'export-rules')}`;
 
   const renderBodyMirrorGroup = () => {
     if (!isCharacterMode) return '';
@@ -197,10 +191,21 @@ export function renderRulesView(all, f, execution = 'review', deletion = {}, set
   const notice = migration?.values?.length ? `<div class="tr-save-pending">旧规则中的 ${migration.values.join('、')} 等数字优先级已归为“高”；不同旧数字之间的顺序可能变化。受影响规则：${migration.rules.slice(0, 5).map(rule => esc(rule.find)).join('、')}${migration.rules.length > 5 ? `等 ${migration.rules.length} 条` : ''}。${button('知道了', 'data-action="dismiss-priority-notice"')}</div>` : '';
   const bodyMirrorHtml = renderBodyMirrorGroup();
   const hasSearchHits = rules.length > 0 || Boolean(bodyMirrorHtml);
-  return `<div class="tr-bar ${deleteMode ? 'tr-rule-delete-bar' : ''}"><div class="tr-rule-search"><input data-rule-filter="search" aria-label="搜索规则" placeholder="搜索" value="${esc(f.search)}">${button('×', `class="tr-search-clear" data-action="clear-rule-search" aria-label="清空搜索" title="清空搜索" ${f.search ? '' : 'disabled'}`)}</div>${deleteMode ? '' : `<div class="tr-group-create">${button('<span class="tr-group-long">＋ 新建分组</span><span class="tr-group-short">＋ 分组</span>', 'data-action="new-group" aria-label="新建分组"')}</div>`}<div class="tr-rule-tools">${ruleTools}</div></div>${executionStatus}<input id="tr-rule-import-file" type="file" accept=".json,application/json" hidden>
-    ${unsupported.length ? `<p class="tr-meta">检测到 ${unsupported.length} 条旧规则，当前引擎不再执行。请先备份规则，再删除或改写为正则。</p>` : ''}
+  return `${unsupported.length ? `<p class="tr-meta">检测到 ${unsupported.length} 条旧规则，当前引擎不再执行。请先备份规则，再删除或改写为正则。</p>` : ''}
     ${notice}
     ${bodyMirrorHtml}${renderGroup(null)}${groups.map(renderGroup).join('')}
-    ${searchTerm && !hasSearchHits ? '<p class="tr-meta">没有符合搜索的规则。</p>' : ''}
-    `;
+    ${searchTerm && !hasSearchHits ? '<p class="tr-meta">没有符合搜索的规则。</p>' : ''}`;
+}
+
+export function renderRulesView(all, f, execution = 'review', deletion = {}, settings = {}) {
+  const isCharacterMode = settings.mode === 'character';
+  const deleteMode = Boolean(deletion.active);
+  const hasUnsupported = all.some(isLegacyRule);
+  const executionStatus = isCharacterMode
+    ? `<div class="tr-execution-status"><span>角色检测仅手动触发并人工审查</span></div>`
+    : `<div class="tr-execution-status"><span>${ruleExecutionStatus(execution, settings)}</span><span class="tr-execution-hint" aria-hidden="true">可前往设置修改</span></div>`;
+  const ruleTools = deleteMode
+    ? ''
+    : `${button('删除', `data-action="begin-rule-delete" ${all.length ? '' : 'disabled'}`)}${button('新增', 'data-action="new-rule"')}${hostIcon('file-import', '导入 JSON 规则集', 'import-rules')}${hasUnsupported ? button('备份旧规则', 'data-action="export-rules-raw"') : hostIcon('file-export', '导出 JSON 规则集', 'export-rules')}`;
+  return `<div class="tr-bar ${deleteMode ? 'tr-rule-delete-bar' : ''}"><div class="tr-rule-search"><input data-rule-filter="search" aria-label="搜索规则" placeholder="搜索" value="${esc(f.search)}">${button('×', `class="tr-search-clear" data-action="clear-rule-search" aria-label="清空搜索" title="清空搜索" ${f.search ? '' : 'disabled'}`)}</div>${deleteMode ? '' : `<div class="tr-group-create">${button('<span class="tr-group-long">＋ 新建分组</span><span class="tr-group-short">＋ 分组</span>', 'data-action="new-group" aria-label="新建分组"')}</div>`}<div class="tr-rule-tools">${ruleTools}</div></div>${executionStatus}<input id="tr-rule-import-file" type="file" accept=".json,application/json" hidden><div class="tr-rules-list">${renderRulesList(all, f, execution, deletion, settings)}</div>`;
 }

@@ -124,6 +124,9 @@ export class RevisionUI {
     this.dialog.addEventListener('pointerdown', e => this.pointerDown(e));
     this.dialog.addEventListener('click', e => this.run(() => this.click(e)));
     this.dialog.addEventListener('input', e => this.input(e));
+    this.dialog.addEventListener('compositionend', e => {
+      if (e.target?.dataset?.ruleFilter) this.input(e);
+    });
     this.dialog.addEventListener('change', e => this.run(() => this.change(e)));
     this.dialog.addEventListener('submit', e => { e.preventDefault(); this.run(() => this.submit(e)); });
     this.dialog.addEventListener('close', () => {
@@ -437,14 +440,14 @@ export class RevisionUI {
   }
   input(e) {
     const el = e.target;
-    if (handleRulesInput(this, el)) return;
+    if (handleRulesInput(this, el, e)) return;
     if (handleCharacterInput(this, el)) return;
     if (handleSettingsHistoryInput(this, el)) return;
     handleReviewInput(this, el);
   }
   async change(e) {
     const el = e.target;
-    if (await handleRulesChange(this, el)) return;
+    if (await handleRulesChange(this, el, e)) return;
     if (handleCharacterChange(this, el)) return;
     if (handleSettingsHistoryChange(this, el)) return;
     handleReviewChange(this, el);
