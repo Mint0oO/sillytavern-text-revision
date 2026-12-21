@@ -447,6 +447,8 @@ function attachFloorBar(ui, host) {
   const select = bar.querySelector('.tr-sf-floor');
   const syncBtn = bar.querySelector('.tr-sf-sync');
 
+  const isInspectable = msg => (ui.c.isInspectableReply ? ui.c.isInspectableReply(msg) : isReply(msg));
+
   const refresh = () => {
     bar.hidden = ui.screen !== 'review';
     if (bar.hidden) return;
@@ -454,7 +456,7 @@ function attachFloorBar(ui, host) {
     const options = [];
     for (let i = chat.length - 1; i >= 0; i--) {
       const msg = chat[i];
-      if (!isReply(msg)) continue;
+      if (!isInspectable(msg)) continue;
       const trimmed = msg.mes.replace(/\s+/g, ' ').trim();
       const preview = trimmed.slice(0, 18) + (trimmed.length > 18 ? '…' : '');
       options.push(`<option value="${i}">${i}# · ${preview.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</option>`);
@@ -466,8 +468,8 @@ function attachFloorBar(ui, host) {
     }
     select.disabled = false;
     select.innerHTML = options.join('');
-    const activeFloor = ui.targetFloor() ?? ui.c.latestReply();
-    if (activeFloor !== null && activeFloor >= 0 && chat[activeFloor] && isReply(chat[activeFloor])) {
+    const activeFloor = ui.targetFloor() ?? ui.c.latestReply({ allowUndoable: true });
+    if (activeFloor !== null && activeFloor >= 0 && chat[activeFloor] && isInspectable(chat[activeFloor])) {
       select.value = String(activeFloor);
     }
   };
@@ -477,8 +479,8 @@ function attachFloorBar(ui, host) {
     if (!Number.isInteger(id) || id < 0) return;
     ui.run(async () => {
       await host.syncChat();
-      if (!isReply(host.context.chat[id])) throw new Error('所选楼层已不存在，请刷新同步。');
-      await ui.open(id, { force: true });
+      if (!isInspectable(host.context.chat[id])) throw new Error('所选楼层已不存在，请刷新同步。');
+      await ui.open(id, { force: false });
     });
   });
 
@@ -486,8 +488,8 @@ function attachFloorBar(ui, host) {
     ui.run(async () => {
       const prev = ui.targetFloor();
       await host.syncChat();
-      const target = prev !== null && isReply(host.context.chat[prev]) ? prev : ui.c.latestReply();
-      await ui.open(target >= 0 ? target : undefined, { force: target >= 0 });
+      const target = prev !== null && isInspectable(host.context.chat[prev]) ? prev : ui.c.latestReply({ allowUndoable: true });
+      await ui.open(target >= 0 ? target : undefined, { force: false });
       ui.say('已同步星落最新对话。');
     });
   });

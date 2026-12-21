@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { RevisionUI, renderChangeLog } from '../ui.js';
 import { renderSettingsView } from '../settings-view.js';
 import { saveReviewDrafts, loadReviewDrafts, matchDraftForRound } from '../ui-drafts.js';
-import { messageIdFromElement } from '../message-buttons.js';
+import { RevisionController, KEY } from '../controller.js';
+import { attachMessageButtons, messageIdFromElement } from '../message-buttons.js';
 // IDs in these DOM doubles are numeric; browsers provide the native CSS API.
 globalThis.CSS ??= { escape: String };
 
@@ -373,5 +374,123 @@ test('saveReviewDrafts persists versionKey and matchDraftForRound rejects mismat
     assert.equal(matchDraftForRound(loaded, { ...roundBase, versionKey: '[0,"v2"]' }, 0), null);
   } finally {
     if (prev === undefined) delete globalThis.sessionStorage; else globalThis.sessionStorage = prev;
+  }
+});
+
+test('per-floor message button reuses auto-applied round instead of wiping rows and undo', async () => {
+  const calls = [];
+  let clickHandler = null;
+  const message = { getAttribute: name => name === 'mesid' ? '0' : null };
+  const action = { closest: sel => sel === '.mes' ? message : (sel === '.tr-message-scan' ? action : null), remove() {} };
+  const chat = {
+    querySelectorAll: () => [],
+    contains: node => node === action,
+    addEventListener(type, fn) { if (type === 'click') clickHandler = fn; },
+  };
+  const root = {
+    body: {},
+    getElementById: id => id === 'chat' ? chat : null,
+  };
+  const ctx = {
+    chatId: 'c1',
+    characterId: 0,
+    groupId: null,
+    chat: [{ is_user: false, mes: '她脊背发凉。', swipe_id: 0, swipes: ['她脊背发凉。'], extra: {} }],
+    chatMetadata: {},
+    extensionSettings: {
+      [KEY]: {
+        enabled: true,
+        autoScan: true,
+        historyDetection: true,
+        ruleExecution: 'review',
+        rules: [{ id: 'r1', kind: 'regex', editorVersion: 1, find: '脊背', values: [], remove: true, action: 'delete', enabled: true, execution: 'auto', priorityLevel: 2, groupId: null }],
+        ruleGroups: [],
+      },
+    },
+    eventTypes: { MESSAGE_EDITED: 'edited', MESSAGE_UPDATED: 'updated' },
+    eventSource: { async emit() {} },
+    updateMessageBlock() {},
+    saveSettingsDebounced() {},
+    async saveChat() {},
+  };
+  const ctl = new RevisionController(() => ctx, async () => {});
+
+  const prevMO = globalThis.MutationObserver;
+  const prevDoc = globalThis.document;
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  globalThis.document = {
+    activeElement: null,
+    documentElement: { style: {} },
+    body: { style: {} },
+    querySelector: () => null,
+  };
+  try {
+    let html = '', logHtml = '', footHtml = '', detectCalls = [];
+    const ui = Object.assign(Object.create(RevisionUI.prototype), {
+      c: ctl,
+      screen: 'review',
+      reviewMode: 'single',
+      capabilities: { floorSwitcher: true, batchReview: false },
+      detecting: false,
+      edit: null,
+      openMenu: null,
+      panelEpoch: 0,
+      panelTarget: null,
+      panelRoundId: null,
+      reviewSelection: null,
+      drafts: new Map(),
+      dialog: {
+        open: false,
+        showModal() { this.open = true; },
+        querySelector: () => ({ insertAdjacentHTML(_pos, content) { logHtml += content; } }),
+      },
+      viewport() {},
+      say() {},
+      badge() {},
+      body(value) { html = value; },
+      legend: () => '',
+      render() { this.review(); },
+      reviewFooter(r) {
+        footHtml = ctl.canUndoRound(r) ? 'UNDO_VISIBLE' : 'NO_UNDO';
+      },
+      async detectPanelTarget(opts) { detectCalls.push(opts); return null; },
+      async run(fn) { await fn(); },
+    });
+    attachMessageButtons(ctl, ui, root);
+    assert.ok(clickHandler, 'click handler should attach to #chat');
+
+    // Simulate auto-apply completing on floor 0.
+    const round = await ctl.detect(0, { auto: true, persist: false });
+    await ctl.commit(round, { automatic: true });
+    assert.equal(ctx.chat[0].mes, '她发凉。');
+
+    const origOpen = ui.open.bind(ui);
+    ui.open = async (id, opts) => {
+      calls.push({ id, opts });
+      return origOpen(id, opts);
+    };
+
+    // Clicking the per-floor message button must pass force: false and reuse the auto-applied round.
+    clickHandler({ target: action, preventDefault() {}, stopPropagation() {} });
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    assert.deepEqual(calls, [{ id: 0, opts: { force: false } }]);
+    assert.equal(detectCalls.length, 0, 'fresh auto-applied round must be reused without rescanning');
+    assert.equal(ui.panelRound()?.groups.length, 1);
+    assert.match(html, /tr-state-applied/);
+    assert.match(html, /<del>脊背<\/del>/);
+    assert.match(logHtml, /修改日志/);
+    assert.equal(ctl.canUndoRound(ui.panelRound()), true);
+    assert.equal(footHtml, 'UNDO_VISIBLE');
+
+    // Once rules change so freshRound is null, open(0, { force: false }) falls back to detectPanelTarget({ skipManualConfirm: false }).
+    ctl.settings().rules[0].values = ['背'];
+    ctl.settings().rules[0].remove = false;
+    ctl.settings().rules[0].action = 'replace';
+    await ui.open(0, { force: false });
+    assert.deepEqual(detectCalls, [{ skipManualConfirm: false }]);
+  } finally {
+    if (prevMO === undefined) delete globalThis.MutationObserver; else globalThis.MutationObserver = prevMO;
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
   }
 });

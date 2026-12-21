@@ -50,8 +50,7 @@ export function attachMessageButtons(c, ui, root = document) {
     const inspectable = c.isInspectableReply ? c.isInspectableReply(message) : isReply(message);
     if (!inspectable) { action.remove(); ui.say('这条回复已不存在或不可检测。', true); return; }
     if (c.settings().enabled === false) { ui.say('插件已停用，请先在设置中启用。', true); return; }
-    const undoEmpty = !isReply(message) && Boolean(c.hasUndoableRound?.(message));
-    ui.run(() => ui.open(messageId, { force: !undoEmpty }));
+    ui.run(() => ui.open(messageId, { force: false }));
   };
   const attach = () => {
     const next = root.getElementById('chat');

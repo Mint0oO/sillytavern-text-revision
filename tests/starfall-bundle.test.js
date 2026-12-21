@@ -597,4 +597,49 @@ test('starfall bundle builds, parses cleanly, and executes end-to-end in mock St
   assert.equal(inst.ui.dialog.querySelector('.tr-floor-trigger'), null);
   assert.equal(inst.ui.dialog.querySelector('.tr-mode-trigger'), null);
   assert.equal(inst.ui.dialog.querySelector('[data-action="batch-scan"]'), null);
+
+  // Switching floors via .tr-sf-floor or clicking .tr-sf-sync must reuse an auto-applied round instead of wiping rows and undo.
+  sandbox.innerWidth = 900;
+  inst.controller.settings().rules.push({
+    id: 'auto_spine',
+    kind: 'regex',
+    find: '脊背',
+    values: [],
+    remove: true,
+    action: 'delete',
+    enabled: true,
+    editorVersion: 1,
+    priorityLevel: 1,
+    execution: 'auto',
+    groupId: null,
+  });
+  starfallMessages.push({
+    db_id: 104,
+    message_id: 3,
+    role: 'assistant',
+    message: '她脊背发凉。',
+    swipe_id: 0,
+    swipes: ['她脊背发凉。'],
+  });
+  for (const fn of hostListeners.get('CHARACTER_MESSAGE_RENDERED') || []) {
+    await fn(3);
+  }
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(starfallMessages[3].message, '她发凉。');
+
+  const sfSelect = inst.ui.dialog.querySelector('.tr-sf-floor');
+  const sfSync = inst.ui.dialog.querySelector('.tr-sf-sync');
+  assert.ok(sfSelect && sfSync);
+  sfSelect.value = '3';
+  sfSelect.dispatchEvent({ type: 'change', target: sfSelect });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(inst.ui.panelRound()?.messageId, 3);
+  assert.equal(inst.ui.panelRound()?.groups.length, 1, 'Selecting auto-applied floor must preserve applied row');
+  assert.ok(inst.ui.panelRound()?.undo, 'Selecting auto-applied floor must preserve undo state');
+
+  sfSync.click();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(inst.ui.panelRound()?.messageId, 3);
+  assert.equal(inst.ui.panelRound()?.groups.length, 1, 'Sync button must preserve applied row');
+  assert.ok(inst.ui.panelRound()?.undo, 'Sync button must preserve undo state');
 });

@@ -557,7 +557,7 @@ export class RevisionUI {
     if (this.c.settings().enabled !== false && this.panelTarget && (force || !this.panelRound())) {
       const msg = this.panelTarget.message;
       if (!isReply(msg) && this.c.hasUndoableRound?.(msg)) return;
-      await this.detectPanelTarget({ skipManualConfirm: true });
+      await this.detectPanelTarget({ skipManualConfirm: force });
     }
   }
   async openDetected(round) {
