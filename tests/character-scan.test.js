@@ -446,10 +446,11 @@ test('character review omits 调整范围, supports section collapse + section s
   const html = renderCharacterReview({
     scanResult: scan,
     collapsedSections: new Set(),
-    legend: () => '',
+    legend: () => '<div class="tr-legend">删除 新增 待改</div>',
     renderRow: (g, editable) => RevisionUI.prototype.row.call({ edit: null, panelRound: () => null }, g, editable, { rowId: g.reviewId, editState: null, isEditing: false }),
   });
   assert.doesNotMatch(html, /调整范围/);
+  assert.doesNotMatch(html, /tr-legend/, 'character review bar must not render legend');
   assert.match(html, /data-char-section-collapse="/);
   assert.match(html, /data-char-section-all="/);
 

@@ -1,4 +1,4 @@
-import { RevisionController, verifyChatSave } from './controller.js';
+import { RevisionController, verifyChatSave, verifyBatchChatSave } from './controller.js';
 import { RevisionUI } from './ui.js';
 import { attachAutoDetection } from './auto-detection.js';
 import { attachMessageButtons } from './message-buttons.js';
@@ -7,8 +7,8 @@ function init() {
   if (document.getElementById('tr-root')) return;
   if (!globalThis.SillyTavern?.getContext) return;
   const getContext = () => SillyTavern.getContext();
-  const c = new RevisionController(getContext, verifyChatSave);
-  const ui = new RevisionUI(c);
+  const c = new RevisionController(getContext, verifyChatSave, { verifyBatchSave: verifyBatchChatSave });
+  const ui = new RevisionUI(c, { floorSwitcher: true, batchReview: true });
   ui.autoDetection = attachAutoDetection(c, ui);
   attachMessageButtons(c, ui);
 
@@ -43,7 +43,7 @@ function init() {
     toggle.addEventListener('change', () => {
       c.settings().enabled = toggle.checked;
       c.detectionSequence++;
-      if (!toggle.checked) ui.autoDetection?.cancel();
+      if (!toggle.checked) { ui.autoDetection?.cancel(); ui.handlePluginDisabled?.(); }
       ui.badge();
       ui.onPluginAvailabilityChange();
       c.saveSettings();

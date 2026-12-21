@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RevisionUI, renderChangeLog } from '../ui.js';
+import { renderSettingsView } from '../settings-view.js';
+import { saveReviewDrafts, loadReviewDrafts, matchDraftForRound } from '../ui-drafts.js';
 import { messageIdFromElement } from '../message-buttons.js';
 // IDs in these DOM doubles are numeric; browsers provide the native CSS API.
 globalThis.CSS ??= { escape: String };
@@ -305,4 +307,71 @@ test('message toolbar ids are read again from the owning host message', () => {
   const message = { getAttribute: name => name === 'mesid' ? '109' : null };
   assert.equal(messageIdFromElement({ closest: selector => selector === '.mes' ? message : null }), 109);
   assert.equal(messageIdFromElement({ closest: () => ({ getAttribute: () => 'not-a-number' }) }), -1);
+});
+
+test('review bar omits legend, exposes borderless floor/mode triggers when enabled, and settings retains preview legend', () => {
+  const round = { id: 'r0', chatKey: '[null,0,"c"]', messageUid: 'u0', count: 1, groups: [], reviewed: false, expected: 'a', undo: null };
+  let html = '';
+  const ui = Object.assign(Object.create(RevisionUI.prototype), {
+    screen: 'review',
+    reviewMode: 'single',
+    capabilities: { floorSwitcher: true, batchReview: true },
+    detecting: false,
+    openMenu: null,
+    panelRoundId: 'r0',
+    reviewSelection: null,
+    drafts: new Map(),
+    c: {
+      settings: () => ({ enabled: true }),
+      context: () => ({ chatId: 'c', characterId: 0, groupId: null, chat: [{ is_user: false, mes: 'a' }] }),
+      history: () => [round],
+      editable: () => true,
+      locateRound: () => 0,
+      resolvePendingWithServer: async () => ({ reloaded: false }),
+      pendingSave: null,
+    },
+    body(value) { html = value; },
+    legend: () => '<div class="tr-legend">删除 新增 待改</div>',
+    row: () => '',
+    reviewFooter() {},
+    dialog: { querySelector: () => ({ insertAdjacentHTML() {} }) },
+  });
+  ui.review();
+  assert.doesNotMatch(html, /tr-legend/);
+  assert.match(html, /class="tr-bar-btn tr-floor-trigger"[^>]*>0#</);
+  assert.match(html, /class="tr-bar-btn tr-mode-trigger"[^>]*>当前楼层</);
+
+  // Pending save banner renders even when panelRound is null.
+  ui.panelRoundId = null;
+  ui.c.pendingSave = { kind: 'batch', chatKey: '[null,0,"c"]', status: 'diverged', items: [{ floorLabel: '1#', after: '新1' }, { floorLabel: '2#', after: '新2' }] };
+  ui.review();
+  assert.match(html, /tr-save-pending/);
+  assert.match(html, /resolve-pending-server/);
+  assert.match(html, /新1/);
+  assert.match(html, /新2/);
+
+  const settingsHtml = renderSettingsView(
+    { enabled: true, autoScan: true, characterRevisionEnabled: true, historyDetection: true, collapseBlankLines: true, ruleExecution: 'review', extractEnabled: false, extractTags: [], excludeEnabled: true, excludeRules: [], appearance: 'minimal', theme: 'light', transparency: 5, palette: 'soft', showLauncher: false },
+    { legend: () => '<div class="tr-legend">删除 新增 待改</div>', slider: () => '', glyph: () => '' },
+  );
+  assert.match(settingsHtml, /tr-palette-preview[^>]*><div class="tr-legend">/);
+  assert.match(settingsHtml, /id="tr-collapse-blank-lines"/);
+  assert.match(settingsHtml, /删段后合并多余空行/);
+});
+
+test('saveReviewDrafts persists versionKey and matchDraftForRound rejects mismatched versions', () => {
+  const store = new Map();
+  const prev = globalThis.sessionStorage;
+  globalThis.sessionStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) };
+  try {
+    const drafts = new Map([['r1:0', { key: 'r1:0', roundId: 'r1', groupId: 0, text: '草稿', expanded: false, chatKey: 'c', messageUid: 'u1', swipeId: 0, versionKey: '[0,"v1"]', expected: '原文', rulesKey: 'rk', values: {} }]]);
+    saveReviewDrafts(drafts, 'test-key');
+    const loaded = loadReviewDrafts('test-key');
+    assert.equal(loaded.get('r1:0').versionKey, '[0,"v1"]');
+    const roundBase = { id: 'r1', chatKey: 'c', messageUid: 'u1', swipeId: 0, expected: '原文', rulesKey: 'rk', groups: [{ id: 0, matches: [] }] };
+    assert.ok(matchDraftForRound(loaded, { ...roundBase, versionKey: '[0,"v1"]' }, 0));
+    assert.equal(matchDraftForRound(loaded, { ...roundBase, versionKey: '[0,"v2"]' }, 0), null);
+  } finally {
+    if (prev === undefined) delete globalThis.sessionStorage; else globalThis.sessionStorage = prev;
+  }
 });

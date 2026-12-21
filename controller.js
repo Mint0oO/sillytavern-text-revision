@@ -1,19 +1,48 @@
-import { DEFAULT_RULES, DEFAULT_EXCLUDE_TAGS, ENGINE_VERSION, applySelected, rebuild, ready, newId, normalizeScope, scopeKey } from './engine.js';
+import { DEFAULT_RULES, DEFAULT_EXCLUDE_TAGS, ENGINE_VERSION, applySelected, rebuild, ready, hasUnappliedManualEdits, newId, normalizeScope, scopeKey } from './engine.js';
 import { scanPrepared } from './scanner.js';
-import { HISTORY_FORMAT_VERSION, compactRound, boundHistory, migrateRounds, upsertRound, restoreBase, restoreUndoGroups, textKey } from './history-store.js';
+import { HISTORY_FORMAT_VERSION, compactRound, boundHistory, migrateRounds, upsertRound, mergeBatchHistory, pinnedFloorKeys, stampReviewedMeta, hasReviewedFingerprints, restoreBase, restoreUndoGroups, textKey } from './history-store.js';
 import { effectiveRules, legacyPriorityValues, legacyPriorityRules, migrateRulePriorities } from './rule-groups.js';
 
 export const KEY = 'text_revision';
 export const clone = value => structuredClone(value);
 export const chatKey = c => JSON.stringify([c.groupId ?? null, c.characterId ?? null, c.chatId ?? c.getCurrentChatId?.()]);
-export const swipeId = m => m.swipe_id ?? 0;
-export const isReply = m => m && !m.is_user && !m.is_system && typeof m.mes === 'string' && m.mes.trim();
-const rulesKey = settings => {
+export const swipeId = m => m?.swipe_id ?? 0;
+export const isReplySlot = m => Boolean(m && !m.is_user && !m.is_system && typeof m.mes === 'string');
+export const isReply = m => Boolean(isReplySlot(m) && m.mes.trim());
+export const messageVersionKey = (message, sid = swipeId(message)) => {
+  const marker = message?.swipe_info?.[sid]?.gen_started ?? message?.swipe_info?.[sid]?.send_date ?? null;
+  return JSON.stringify([sid, marker]);
+};
+export const hasConsistentSwipe = (message, sid = swipeId(message), expectedText = message?.mes) => (
+  !Array.isArray(message?.swipes) || message.swipes[sid] === undefined || message.swipes[sid] === expectedText
+);
+export const rulesKey = settings => {
   const input = JSON.stringify([settings.enabled !== false, settings.ruleExecution ?? 'review', settings.ungroupedEnabled !== false, settings.rules, settings.ruleGroups]);
   let hash = 0xcbf29ce484222325n;
   for (let i = 0; i < input.length; i++) hash = BigInt.asUintN(64, (hash ^ BigInt(input.charCodeAt(i))) * 0x100000001b3n);
   return `${input.length}:${hash.toString(16)}`;
 };
+
+export function locateMessageTarget(chat, target, { allowEmpty = false } = {}) {
+  if (!Array.isArray(chat) || !target) throw new Error('所选楼层已不存在或身份无法确认，请重新选择该楼层。');
+  let messageId = -1;
+  if (target.messageUid) {
+    const matches = [];
+    for (let i = 0; i < chat.length; i++) {
+      if (chat[i]?.extra?.[KEY]?.id === target.messageUid) matches.push(i);
+    }
+    if (matches.length !== 1) throw new Error('所选楼层已不存在或身份无法确认，请重新选择该楼层。');
+    messageId = matches[0];
+  } else {
+    messageId = chat.indexOf(target.message);
+    if (messageId < 0) throw new Error('所选楼层已不存在或身份无法确认，请重新选择该楼层。');
+  }
+  const message = chat[messageId];
+  const ok = allowEmpty ? isReplySlot(message) : isReply(message);
+  if (!ok) throw new Error('所选楼层已不存在或不可编辑，请重新选择该楼层。');
+  return { messageId, message };
+}
+
 export class DetectionCancelledError extends Error {
   constructor() { super('检测任务已取消。'); this.name = 'DetectionCancelledError'; }
 }
@@ -22,10 +51,121 @@ export class SaveConflictError extends Error {
   constructor(status, message) { super(message); this.name = 'SaveConflictError'; this.status = status; }
 }
 
+const sameJson = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+function snapshotMessageFields(m, sid) {
+  const hasSwipes = Array.isArray(m?.swipes);
+  const hadExtra = Boolean(m && Object.hasOwn(m, 'extra') && m.extra && typeof m.extra === 'object');
+  const hadKeyExtra = Boolean(hadExtra && Object.hasOwn(m.extra, KEY));
+  const hadTokenCount = Boolean(hadExtra && Object.hasOwn(m.extra, 'token_count'));
+  const swipeExtra = m?.swipe_info?.[sid]?.extra;
+  const hadSwipeTokenCount = Boolean(swipeExtra && typeof swipeExtra === 'object' && Object.hasOwn(swipeExtra, 'token_count'));
+  return {
+    mes: m?.mes,
+    hadSwipes: hasSwipes,
+    swipeText: hasSwipes ? m.swipes[sid] : undefined,
+    hadTokenCount,
+    tokenCount: hadTokenCount ? clone(m.extra.token_count) : undefined,
+    hadSwipeTokenCount,
+    swipeTokenCount: hadSwipeTokenCount ? clone(swipeExtra.token_count) : undefined,
+    hadExtra,
+    hadKeyExtra,
+    oldKeyExtra: hadKeyExtra ? clone(m.extra[KEY]) : undefined,
+  };
+}
+
+function restoreMessageFields(m, sid, item, afterText, { rollbackUid = false } = {}) {
+  let clean = true;
+  if (m.mes === afterText) m.mes = item.before;
+  else if (m.mes !== item.before) clean = false;
+
+  if (item.hadSwipes && Array.isArray(m.swipes)) {
+    if (m.swipes[sid] === afterText) m.swipes[sid] = item.swipeText !== undefined ? item.swipeText : item.before;
+    else if (m.swipes[sid] !== (item.swipeText !== undefined ? item.swipeText : item.before)) clean = false;
+  }
+
+  if (item.hadTokenCount) {
+    if (m.extra && !Object.hasOwn(m.extra, 'token_count')) m.extra.token_count = clone(item.tokenCount);
+  }
+  if (item.hadSwipeTokenCount) {
+    const swipeExtra = m.swipe_info?.[sid]?.extra;
+    if (swipeExtra && !Object.hasOwn(swipeExtra, 'token_count')) swipeExtra.token_count = clone(item.swipeTokenCount);
+  }
+
+  if (rollbackUid && !item.hadPersistedUid) {
+    if (m.extra?.[KEY]?.id === item.messageUid) {
+      if (item.hadKeyExtra) m.extra[KEY] = clone(item.oldKeyExtra);
+      else delete m.extra[KEY];
+      if (!item.hadExtra && m.extra && !Object.keys(m.extra).length) delete m.extra;
+    } else if (m.extra?.[KEY]?.id !== item.oldKeyExtra?.id) {
+      clean = false;
+    }
+  }
+  return clean;
+}
+
+function isEditingInDom(messageId) {
+  return typeof document !== 'undefined' && Boolean(document.querySelector?.(`.mes[mesid="${messageId}"] .edit_textarea`));
+}
+
+function buildServerBody(c) {
+  const group = c.groupId !== undefined && c.groupId !== null && c.groupId !== false;
+  const character = c.characters?.[c.characterId];
+  return {
+    url: group ? '/api/chats/group/get' : '/api/chats/get',
+    body: group ? { id: c.chatId } : { ch_name: character?.name, file_name: c.chatId, avatar_url: character?.avatar },
+  };
+}
+
+async function fetchServerChat(c) {
+  const { url, body } = buildServerBody(c);
+  const response = await fetch(url, {
+    method: 'POST', headers: c.getRequestHeaders(), cache: 'no-store', body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw new Error('无法读取已保存的聊天，请检查网络。');
+  const saved = await response.json();
+  if (!Array.isArray(saved)) throw new Error('服务器返回的聊天格式异常。');
+  const metadata = saved.find(item => item?.chat_metadata)?.chat_metadata ?? {};
+  const messages = saved.filter(m => typeof m?.mes === 'string');
+  return { saved, metadata, messages };
+}
+
+function locateServerMessageForItem(messages, item) {
+  if (item.messageUid) {
+    const byUid = [];
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i]?.extra?.[KEY]?.id === item.messageUid) byUid.push({ index: i, message: messages[i] });
+    }
+    if (byUid.length === 1) return { state: 'found', message: byUid[0].message, index: byUid[0].index };
+    if (byUid.length > 1) return { state: 'ambiguous' };
+  }
+  // If UID was not persisted before this commit, check the original slot strictly without ambiguity.
+  if (!item.hadPersistedUid && Number.isInteger(item.messageId) && item.messageId >= 0 && item.messageId < messages.length) {
+    const candidate = messages[item.messageId];
+    if (candidate && !candidate.extra?.[KEY]?.id && messageVersionKey(candidate, item.swipeId) === item.versionKey) {
+      return { state: 'found_no_uid', message: candidate, index: item.messageId };
+    }
+  }
+  return { state: 'missing' };
+}
+
+function rebuildWithPatches(base, groups, blankLinePatches = []) {
+  const text = rebuild({ base, groups }, { collapseBlankLines: false });
+  if (!Array.isArray(blankLinePatches) || !blankLinePatches.length) return text;
+  let out = text;
+  for (const patch of [...blankLinePatches].sort((a, b) => b.start - a.start)) {
+    if (out.slice(patch.start, patch.start + patch.removed.length) === patch.removed) {
+      out = out.slice(0, patch.start) + patch.inserted + out.slice(patch.start + patch.removed.length);
+    }
+  }
+  return out;
+}
+
 export class RevisionController {
-  constructor(getContext, verifySave) {
+  constructor(getContext, verifySave, { verifyBatchSave = null } = {}) {
     this.context = getContext;
     this.verifySave = verifySave;
+    this.verifyBatchSave = verifyBatchSave;
     this.busy = false;
     this.onChange = () => {};
     this.selectedId = null;
@@ -35,6 +175,10 @@ export class RevisionController {
     this.pendingSave = this.loadPendingState();
     this.runtimeRounds = new Map();
     this.recordSaveError = null;
+    // Runtime-only server baseline & persisted UID tracker (NEVER stored on round objects).
+    this.serverBaseline = { chatKey: null, meta: null, known: false };
+    this.persistedUids = new Set();
+    this.getProtectedDraftFloors = () => new Set();
   }
   settings() {
     const c = this.context();
@@ -65,6 +209,7 @@ export class RevisionController {
     s.autoScan ??= true;
     s.ruleExecution ??= 'review';
     s.historyDetection ??= true;
+    s.collapseBlankLines ??= true;
     s.showLauncher ??= false;
     s.launcherTransparency ??= 0;
     s.launcherColor ??= 'theme';
@@ -73,7 +218,6 @@ export class RevisionController {
     s.extractEnabled ??= true;
     s.excludeEnabled ??= true;
     s.excludeRules ??= s.excludeTags.map(name => ({ start: `<${name}>`, end: `</${name}>` }));
-    // Only replace the unchanged former defaults; preserve custom exclusions.
     if (!s.exclusionDefaultsVersion) {
       const old = ['think', 'thinking', 'reasoning', 'script', 'style'];
       if (s.excludeRules.length === old.length && old.every(name => s.excludeRules.some(p => p.start === `<${name}>` && p.end === `</${name}>`))) {
@@ -84,8 +228,42 @@ export class RevisionController {
     }
     return s;
   }
+  ensureServerBaseline(c = this.context()) {
+    const key = chatKey(c);
+    if (this.serverBaseline.chatKey === key) return this.serverBaseline;
+    this.serverBaseline = { chatKey: key, meta: clone(c.chatMetadata?.[KEY] ?? null), known: true };
+    this.persistedUids = new Set();
+    for (const msg of c.chat ?? []) {
+      const uid = msg?.extra?.[KEY]?.id;
+      if (uid) this.persistedUids.add(`${key}:${uid}`);
+    }
+    return this.serverBaseline;
+  }
+  resetBaseline(c = null) {
+    this.serverBaseline = { chatKey: null, meta: null, known: false };
+    this.persistedUids = new Set();
+    if (c) this.ensureServerBaseline(c);
+  }
+  updateServerBaseline(c, meta, confirmedUids = []) {
+    const key = chatKey(c);
+    this.serverBaseline = { chatKey: key, meta: clone(meta ?? null), known: true };
+    for (const uid of confirmedUids) if (uid) this.persistedUids.add(`${key}:${uid}`);
+  }
+  isUidPersisted(c, uid) {
+    if (!uid) return false;
+    this.ensureServerBaseline(c);
+    return this.persistedUids.has(`${chatKey(c)}:${uid}`);
+  }
+  protectedFloors(rounds = this.context().chatMetadata?.[KEY]?.rounds ?? []) {
+    const extra = new Set();
+    try {
+      for (const uid of this.getProtectedDraftFloors?.() ?? []) if (uid) extra.add(uid);
+    } catch { /* ignore UI callback errors */ }
+    return pinnedFloorKeys(rounds, extra);
+  }
   history() {
-    const metadata = this.context().chatMetadata?.[KEY];
+    const c = this.context();
+    const metadata = c.chatMetadata?.[KEY];
     if (!metadata) return [];
     if (metadata.formatVersion !== HISTORY_FORMAT_VERSION) {
       const legacy = metadata.rounds ?? [];
@@ -95,79 +273,147 @@ export class RevisionController {
     }
     return (metadata.rounds ?? []).map(record => {
       const runtime = this.runtimeRounds.get(record.id);
-      if (record.logOnly) return record;
+      if (record.logOnly) { this.runtimeRounds.delete(record.id); return record; }
       if (runtime && (textKey(runtime.expected) !== record.expectedKey || runtime.reviewed !== record.reviewed || (runtime.log?.length ?? 0) !== (record.log?.length ?? 0))) {
         this.runtimeRounds.delete(record.id);
       }
       if (this.runtimeRounds.has(record.id)) return runtime;
-      const matches = this.context().chat.filter(message => message?.extra?.[KEY]?.id === record.messageUid);
+      const matches = (c.chat ?? []).filter(message => message?.extra?.[KEY]?.id === record.messageUid);
       const message = matches.length === 1 ? matches[0] : null;
-      const marker = message?.swipe_info?.[record.swipeId]?.gen_started ?? message?.swipe_info?.[record.swipeId]?.send_date ?? null;
-      if (!message || swipeId(message) !== record.swipeId || JSON.stringify([record.swipeId, marker]) !== record.versionKey || textKey(message.mes) !== record.expectedKey) return record;
-      const base = restoreBase(message.mes, record.groups, record.baseKey);
+      if (!message || swipeId(message) !== record.swipeId || messageVersionKey(message, record.swipeId) !== record.versionKey || textKey(message.mes) !== record.expectedKey || !hasConsistentSwipe(message, record.swipeId, message.mes)) return record;
+      const base = restoreBase(message.mes, record.groups, record.baseKey, record.blankLinePatches);
       if (base === null) return record;
       const hydrated = { ...record, base, expected: message.mes };
       if (hydrated.undo) {
         const groups = hydrated.undo.groups ?? restoreUndoGroups(hydrated.groups, hydrated.undo.patches);
         if (!groups) return record;
-        hydrated.undo = { ...hydrated.undo, groups, text: rebuild({ base, groups }) };
+        hydrated.undo = { ...hydrated.undo, groups, text: rebuildWithPatches(base, groups, hydrated.undo.blankLinePatches) };
       }
       this.runtimeRounds.set(record.id, hydrated);
       return hydrated;
     });
   }
-  syncRound(round, touched = false) {
+  syncRound(round, optionsOrTouched = false) {
+    const opts = typeof optionsOrTouched === 'boolean' ? { touched: optionsOrTouched, mode: 'commit', expectedPrevKey: null } : (optionsOrTouched ?? {});
+    const { touched = false, mode = 'commit', expectedPrevKey = null } = opts;
     const metadata = this.context().chatMetadata?.[KEY];
-    if (!metadata?.rounds?.some(item => item.id === round.id)) return;
+    if (!metadata?.rounds) return false;
+    const stored = metadata.rounds.find(item => item.id === round.id);
+    if (!stored) { this.runtimeRounds.delete(round.id); return false; }
+    if (mode === 'draft') {
+      if (stored.logOnly || stored.expectedKey !== textKey(round.expected)) {
+        this.runtimeRounds.delete(round.id);
+        return false;
+      }
+    } else if (expectedPrevKey !== null) {
+      if (stored.logOnly || stored.expectedKey !== expectedPrevKey) {
+        this.runtimeRounds.delete(round.id);
+        return false;
+      }
+    }
     if (touched) round.touchedAt = Date.now();
-    metadata.rounds = boundHistory(metadata.rounds.map(item => item.id === round.id ? compactRound(round) : item));
-    this.runtimeRounds.set(round.id, round);
-    for (const item of metadata.rounds) if (item.logOnly) this.runtimeRounds.delete(item.id);
+    const pinnedFloors = this.protectedFloors(metadata.rounds);
+    metadata.rounds = boundHistory(metadata.rounds.map(item => item.id === round.id ? compactRound(round) : item), { pinnedFloors });
+    const updated = metadata.rounds.find(item => item.id === round.id);
+    if (!updated || updated.logOnly) this.runtimeRounds.delete(round.id);
+    else this.runtimeRounds.set(round.id, round);
+    return true;
   }
   loadPendingState() {
     try {
       const value = JSON.parse(sessionStorage.getItem('henge-pending-save-v1') || 'null');
-      return value?.chatKey && typeof value.text === 'string' ? value : null;
+      if (!value?.chatKey) return null;
+      if (value.kind === 'batch' && Array.isArray(value.items)) return value;
+      if (typeof value.text === 'string' || Array.isArray(value.items)) return value;
+      return null;
     } catch { return null; }
   }
   savePendingState() {
     try {
       if (!this.pendingSave) sessionStorage.removeItem('henge-pending-save-v1');
       else {
-        const { chatKey, text, before, status, round } = this.pendingSave;
-        const identity = round ? { id: round.id, messageUid: round.messageUid, messageId: round.messageId, swipeId: round.swipeId, reviewed: round.reviewed } : this.pendingSave.identity;
-        sessionStorage.setItem('henge-pending-save-v1', JSON.stringify({ chatKey, text, before, status, identity }));
+        const p = this.pendingSave;
+        const serializable = {
+          kind: p.kind ?? 'single',
+          mode: p.mode ?? 'body',
+          chatKey: p.chatKey,
+          status: p.status,
+          undo: Boolean(p.undo),
+          scanId: p.scanId ?? null,
+          text: p.text,
+          before: p.before,
+          identity: p.round ? { id: p.round.id, messageUid: p.round.messageUid, messageId: p.round.messageId, swipeId: p.round.swipeId, versionKey: p.round.versionKey, reviewed: p.round.reviewed } : p.identity,
+          localPreMeta: p.localPreMeta ?? null,
+          serverBaseMeta: p.serverBaseMeta ?? null,
+          serverBaseMetaKnown: Boolean(p.serverBaseMetaKnown),
+          expectedMeta: p.expectedMeta ?? null,
+          hadTainted: Boolean(p.hadTainted),
+          oldTainted: p.oldTainted,
+          items: Array.isArray(p.items) ? p.items.map(it => ({
+            messageId: it.messageId,
+            messageUid: it.messageUid,
+            hadPersistedUid: Boolean(it.hadPersistedUid),
+            swipeId: it.swipeId,
+            versionKey: it.versionKey,
+            before: it.before,
+            after: it.after,
+            floorLabel: it.floorLabel,
+            hadSwipes: Boolean(it.hadSwipes),
+            swipeText: it.swipeText,
+            hadTokenCount: Boolean(it.hadTokenCount),
+            tokenCount: it.tokenCount,
+            hadSwipeTokenCount: Boolean(it.hadSwipeTokenCount),
+            swipeTokenCount: it.swipeTokenCount,
+            hadExtra: Boolean(it.hadExtra),
+            hadKeyExtra: Boolean(it.hadKeyExtra),
+            oldKeyExtra: it.oldKeyExtra,
+          })) : undefined,
+        };
+        sessionStorage.setItem('henge-pending-save-v1', JSON.stringify(serializable));
       }
-    } catch { /* In-memory guard still protects the active page. */ }
+    } catch {
+      this.onChange({ type: 'pending-storage-failed' });
+    }
   }
   current() { return this.history().find(r => r.id === this.selectedId) ?? this.history().at(-1); }
-  latestReply() { return this.context().chat.findLastIndex(isReply); }
-  captureTarget(messageId) {
+  hasUndoableRound(message) {
+    if (!isReplySlot(message)) return false;
+    const uid = message.extra?.[KEY]?.id;
+    if (!uid) return false;
+    const sid = swipeId(message), vKey = messageVersionKey(message, sid);
+    if (!hasConsistentSwipe(message, sid, message.mes)) return false;
+    const rounds = this.history();
+    const round = rounds.findLast(r => !r.logOnly && r.messageUid === uid && r.versionKey === vKey && r.expected === message.mes && Boolean(r.undo));
+    return Boolean(round);
+  }
+  isInspectableReply(message) {
+    return Boolean(isReply(message) || this.hasUndoableRound(message));
+  }
+  latestReply({ allowUndoable = false } = {}) {
+    return (this.context().chat ?? []).findLastIndex(m => allowUndoable ? this.isInspectableReply(m) : isReply(m));
+  }
+  captureTarget(messageId, { allowUndoable = false } = {}) {
     const c = this.context(), message = c.chat[messageId];
-    if (!isReply(message)) throw new Error('所选楼层不是可检测的 AI 回复。');
+    const ok = allowUndoable ? this.isInspectableReply(message) : isReply(message);
+    if (!ok) throw new Error('所选楼层不是可检测的 AI 回复。');
     return { chatKey: chatKey(c), message, messageUid: message.extra?.[KEY]?.id ?? null };
   }
-  resolveTarget(target) {
+  resolveTarget(target, { allowEmpty = false } = {}) {
     const c = this.context();
     if (!target || target.chatKey !== chatKey(c)) throw new Error('聊天已切换，所选楼层已失效。');
-    let messageId = c.chat.indexOf(target.message);
-    if (messageId < 0 && target.messageUid) {
-      const matches = c.chat.map((message, id) => message?.extra?.[KEY]?.id === target.messageUid ? id : -1).filter(id => id >= 0);
-      if (matches.length === 1) messageId = matches[0];
-    }
-    const message = c.chat[messageId];
-    if (!isReply(message) || target.messageUid && message.extra?.[KEY]?.id !== target.messageUid) {
-      throw new Error('所选楼层已不存在或身份无法确认，请重新选择该楼层。');
-    }
+    const { messageId, message } = locateMessageTarget(c.chat, target, { allowEmpty });
     target.message = message;
     target.messageUid ??= message.extra?.[KEY]?.id ?? null;
     return messageId;
   }
-  locateRound(round) {
+  locateRound(round, { allowEmpty = false } = {}) {
     const c = this.context();
     if (!round || round.chatKey !== chatKey(c) || !round.messageUid) return -1;
-    const matches = c.chat.map((message, id) => message?.extra?.[KEY]?.id === round.messageUid ? id : -1).filter(id => id >= 0);
-    if (matches.length !== 1 || !isReply(c.chat[matches[0]])) return -1;
+    const allow = allowEmpty || (round.expected === '' && Boolean(round.undo));
+    const matches = (c.chat ?? []).map((message, id) => message?.extra?.[KEY]?.id === round.messageUid ? id : -1).filter(id => id >= 0);
+    if (matches.length !== 1) return -1;
+    const msg = c.chat[matches[0]];
+    if (!(allow ? isReplySlot(msg) : isReply(msg))) return -1;
     round.messageId = matches[0];
     return matches[0];
   }
@@ -178,36 +424,61 @@ export class RevisionController {
   }
   freshRound(target) {
     let messageId;
-    try { messageId = this.resolveTarget(target); } catch { return null; }
+    try { messageId = this.resolveTarget(target, { allowEmpty: true }); } catch { return null; }
     const message = this.context().chat[messageId], uid = message.extra?.[KEY]?.id;
     if (!uid) return null;
-    const round = this.history().findLast(item => item.messageUid === uid && item.swipeId === swipeId(message) && item.expected === message.mes);
-    return round && this.editable(round) ? round : null;
+    const sid = swipeId(message), vKey = messageVersionKey(message, sid);
+    if (!hasConsistentSwipe(message, sid, message.mes)) return null;
+    const round = this.history().findLast(item => !item.logOnly && item.messageUid === uid && item.swipeId === sid && item.versionKey === vKey && item.expected === message.mes);
+    return round && (this.editable(round) || (round.undo && round.expected === '')) ? round : null;
   }
   assertIdle() {
     if (this.busy) throw new Error('正在保存，请稍候。');
     if (this.pendingSave) throw new Error('上一笔保存尚未确认，请返回对应聊天并重新确认保存状态。');
   }
-  target(round, expected = round?.expected) {
+  target(round, expected = round?.expected, { allowEmpty = false } = {}) {
     const c = this.context();
     if (!round || chatKey(c) !== round.chatKey) throw new Error('聊天已切换，请重新检测当前回复。');
-    const messageId = this.locateRound(round), m = c.chat[messageId];
+    const allow = allowEmpty || (expected === '' && Boolean(round.undo));
+    const messageId = this.locateRound(round, { allowEmpty: allow }), m = c.chat[messageId];
     if (messageId < 0) throw new Error('所选楼层已不存在或身份无法确认，请重新选择该楼层。');
-    if (swipeId(m) !== round.swipeId || m.mes !== expected) {
+    const sid = swipeId(m);
+    if (sid !== round.swipeId || messageVersionKey(m, sid) !== round.versionKey || m.mes !== expected || !hasConsistentSwipe(m, sid, expected)) {
       throw new Error('正文或回复版本已变化，请重新检测，避免覆盖你的修改。');
     }
     return m;
   }
   editable(round) {
-    try { this.target(round); return !round.logOnly && this.history().some(r => r.id === round.id) && this.settings().enabled !== false && round.engineVersion === ENGINE_VERSION && round.rulesKey === rulesKey(this.settings()) && round.scope !== undefined && scopeKey(round.scope) === scopeKey(this.settings()) && !this.history().some(r => r.id !== round.id && r.number > round.number && r.messageUid === round.messageUid && r.versionKey === round.versionKey); }
-    catch { return false; }
+    try {
+      const allowEmpty = round?.expected === '' && Boolean(round?.undo);
+      this.target(round, round?.expected, { allowEmpty });
+      return !round.logOnly &&
+        this.history().some(r => r.id === round.id) &&
+        this.settings().enabled !== false &&
+        round.engineVersion === ENGINE_VERSION &&
+        round.rulesKey === rulesKey(this.settings()) &&
+        round.scope !== undefined &&
+        scopeKey(round.scope) === scopeKey(this.settings()) &&
+        !this.history().some(r => r.id !== round.id && r.number > round.number && r.messageUid === round.messageUid && r.versionKey === round.versionKey);
+    } catch { return false; }
+  }
+  canUndoRound(round) {
+    if (!round?.undo || round.logOnly) return false;
+    try {
+      this.target(round, round.expected, { allowEmpty: true });
+      return this.settings().enabled !== false && this.history().some(r => r.id === round.id);
+    } catch { return false; }
   }
   async detect(messageId = this.latestReply(), { auto = false, persist = true, signal, onReady = () => {} } = {}) {
     this.assertIdle();
     if (this.settings().enabled === false) throw new Error('插件已停用，请先在设置中启用。');
-    const c = this.context(), m = c.chat[messageId];
+    const c = this.context();
+    this.ensureServerBaseline(c);
+    const m = c.chat[messageId];
     if (!c.chatId && !c.getCurrentChatId?.()) throw new Error('请先打开并保存一个聊天。');
     if (!isReply(m)) throw new Error('当前没有可检测的 AI 回复。');
+    const sid = swipeId(m), vKey = messageVersionKey(m, sid);
+    if (!hasConsistentSwipe(m, sid, m.mes)) throw new Error('正文与回复版本数据不一致，请先刷新或核对当前消息。');
     const sequence = this.detectionSequence, task = {};
     this.detectionTasks.set(m, task);
     const checkCancelled = () => {
@@ -215,38 +486,54 @@ export class RevisionController {
     };
     checkCancelled();
     const settings = this.settings(), rules = clone(effectiveRules(settings.rules, settings.ruleGroups, settings.ungroupedEnabled !== false)), scope = normalizeScope(settings);
-    const snapshot = { key: chatKey(c), target: this.captureTarget(messageId), text: m.mes, swipe: swipeId(m), rules: rulesKey(settings) };
+    const sKey = scopeKey(scope), rKey = rulesKey(settings);
+    const snapshot = { key: chatKey(c), target: this.captureTarget(messageId), text: m.mes, swipe: sid, versionKey: vKey, rules: rKey, scopeKey: sKey };
+    const existingUid = m.extra?.[KEY]?.id ?? null;
     const history = this.history();
-    const previous = history.findLast(r => r.messageUid === m.extra?.[KEY]?.id && r.swipeId === swipeId(m));
-    if (auto && previous?.engineVersion === ENGINE_VERSION && previous.rulesKey === snapshot.rules && previous?.scope && scopeKey(previous.scope) === scopeKey(scope) && previous.expected === m.mes) {
-      if (this.selectedId !== previous.id) { this.selectedId = previous.id; this.onChange(); }
-      return null;
+    const previous = existingUid ? history.findLast(r => r.messageUid === existingUid && r.versionKey === vKey) : null;
+    if (auto && previous) {
+      if (!previous.logOnly && hasUnappliedManualEdits(previous.groups)) return null;
+      if (!previous.logOnly && previous.engineVersion === ENGINE_VERSION && previous.rulesKey === rKey && previous.scope && scopeKey(previous.scope) === sKey && previous.expected === m.mes) {
+        if (this.selectedId !== previous.id) { this.selectedId = previous.id; this.onChange(); }
+        return null;
+      }
+      if (previous.logOnly && hasReviewedFingerprints(previous) && previous.engineVersion === ENGINE_VERSION && previous.reviewedRulesKey === rKey && previous.reviewedScopeKey === sKey && previous.expectedKey === textKey(m.mes)) {
+        return null;
+      }
+    }
+    // Check 10-floor pinned capacity before scanning or mutating any message UID/metadata.
+    const existingRounds = c.chatMetadata?.[KEY]?.rounds ?? [];
+    const pinnedBefore = this.protectedFloors(existingRounds);
+    if (pinnedBefore.size >= 10 && (!existingUid || !pinnedBefore.has(existingUid))) {
+      throw new Error('已有 10 个楼层保留未应用的手工修改或草稿，请先应用或在「记录」页放弃其中至少一层后再检测新楼层。');
     }
     const round = await scanPrepared(snapshot.text, rules, { scope, context: c, executionDefault: settings.ruleExecution, groups: settings.ruleGroups });
     checkCancelled();
     const now = this.context();
     let currentMessageId = -1;
-    try { currentMessageId = this.resolveTarget(snapshot.target); } catch { /* Report the common stale-detection error below. */ }
+    try { currentMessageId = this.resolveTarget(snapshot.target); } catch { /* Report stale error below. */ }
     const currentMessage = now.chat[currentMessageId];
-    if (chatKey(now) !== snapshot.key || !currentMessage || currentMessage.mes !== snapshot.text || swipeId(currentMessage) !== snapshot.swipe || scopeKey(this.settings()) !== scopeKey(scope) || rulesKey(this.settings()) !== snapshot.rules) {
+    if (chatKey(now) !== snapshot.key || !currentMessage || currentMessage.mes !== snapshot.text || swipeId(currentMessage) !== snapshot.swipe || messageVersionKey(currentMessage, snapshot.swipe) !== snapshot.versionKey || !hasConsistentSwipe(currentMessage, snapshot.swipe, snapshot.text) || scopeKey(this.settings()) !== snapshot.scopeKey || rulesKey(this.settings()) !== snapshot.rules) {
       throw new Error('检测期间正文或设置已变化，请重新检测。');
     }
-    if (this.busy) throw new DetectionCancelledError();
+    if (this.busy || this.pendingSave) throw new DetectionCancelledError();
+    const currentUid = currentMessage.extra?.[KEY]?.id ?? null;
+    const pinnedNow = this.protectedFloors(now.chatMetadata?.[KEY]?.rounds ?? []);
+    if (pinnedNow.size >= 10 && (!currentUid || !pinnedNow.has(currentUid))) {
+      throw new Error('已有 10 个楼层保留未应用的手工修改或草稿，请先应用或在「记录」页放弃其中至少一层后再检测新楼层。');
+    }
     currentMessage.extra ??= {};
     currentMessage.extra[KEY] ??= { id: newId() };
     const prior = this.history(), uid = currentMessage.extra[KEY].id;
-    const marker = currentMessage.swipe_info?.[snapshot.swipe]?.gen_started ?? currentMessage.swipe_info?.[snapshot.swipe]?.send_date ?? null;
-    const versionKey = JSON.stringify([snapshot.swipe, marker]);
-    const priorVersion = prior.findLast(item => item.messageUid === uid && item.versionKey === versionKey);
+    const priorVersion = prior.findLast(item => item.messageUid === uid && item.versionKey === vKey);
     round.log = clone(priorVersion?.log ?? []);
-    Object.assign(round, { rulesKey: snapshot.rules, chatKey: chatKey(now), messageId: currentMessageId, messageUid: uid, swipeId: swipeId(currentMessage), versionKey, version: priorVersion?.version ?? 1 + Math.max(0, ...prior.filter(item => item.messageUid === uid).map(item => item.version ?? 1)), number: (now.chatMetadata[KEY]?.total ?? 0) + 1 });
-    const stored = upsertRound(now.chatMetadata[KEY]?.rounds ?? [], round);
+    Object.assign(round, { rulesKey: snapshot.rules, chatKey: chatKey(now), messageId: currentMessageId, messageUid: uid, swipeId: sid, versionKey: vKey, version: priorVersion?.version ?? 1 + Math.max(0, ...prior.filter(item => item.messageUid === uid).map(item => item.version ?? 1)), number: (now.chatMetadata[KEY]?.total ?? 0) + 1 });
+    const stored = upsertRound(now.chatMetadata[KEY]?.rounds ?? [], round, { pinnedFloors: pinnedNow });
     now.chatMetadata[KEY] = { ...now.chatMetadata[KEY], formatVersion: HISTORY_FORMAT_VERSION, total: round.number, rounds: stored };
     this.runtimeRounds.set(round.id, round);
     const retained = new Set(stored.filter(item => !item.logOnly).map(item => item.id));
     for (const id of this.runtimeRounds.keys()) if (!retained.has(id)) this.runtimeRounds.delete(id);
     this.selectedId = round.id;
-    // Record persistence never locks reading, selection or draft editing.
     onReady(round);
     this.onChange({ type: 'detection', round });
     if (persist) await this.persistDraft();
@@ -256,6 +543,7 @@ export class RevisionController {
   enqueueWrite(operation, key = chatKey(this.context())) {
     const next = this.writeTail.then(() => {
       if (chatKey(this.context()) !== key) throw new DetectionCancelledError();
+      if (this.pendingSave) throw new Error('上一笔保存尚未确认，请返回对应聊天并重新确认保存状态。');
       return operation();
     });
     this.writeTail = next.catch(() => {});
@@ -263,13 +551,14 @@ export class RevisionController {
   }
   async persistDraft() {
     if (this.pendingSave) throw new Error('上一笔保存尚未确认，暂不保存记录以免覆盖服务器正文。');
-    for (const round of this.runtimeRounds.values()) this.syncRound(round);
     try {
       const key = chatKey(this.context());
       await this.enqueueWrite(async () => {
+        for (const round of [...this.runtimeRounds.values()]) this.syncRound(round, { mode: 'draft' });
         const c = this.context();
         await c.saveChat();
         if (chatKey(this.context()) !== key) throw new DetectionCancelledError();
+        this.serverBaseline.known = false;
       }, key);
       this.recordSaveError = null;
     } catch (error) {
@@ -279,156 +568,867 @@ export class RevisionController {
       throw new Error(`检测记录尚未可靠保存：${error.message}`);
     }
   }
+  async discardRoundEdits(roundId) {
+    this.assertIdle();
+    const c = this.context();
+    const metadata = c.chatMetadata?.[KEY];
+    const stored = metadata?.rounds?.find(item => item.id === roundId);
+    if (!stored) return false;
+    const clear = groups => {
+      for (const g of groups ?? []) {
+        if (!g || g.applied != null && !((g.manual && g.draft != null) || g.userEdited)) continue;
+        if (g.manual) { g.manual = false; g.draft = null; }
+        g.userEdited = false;
+        g.selected = false;
+      }
+    };
+    clear(stored.groups);
+    const runtime = this.runtimeRounds.get(roundId);
+    if (runtime) clear(runtime.groups);
+    this.runtimeRounds.delete(roundId);
+    const pinnedFloors = this.protectedFloors(metadata.rounds);
+    metadata.rounds = boundHistory(metadata.rounds, { pinnedFloors });
+    await this.persistDraft();
+    this.onChange();
+    return true;
+  }
   async confirmPendingSave() {
+    if (this.busy) throw new Error('正在处理保存确认，请稍候。');
     const pending = this.pendingSave;
     if (!pending || pending.chatKey !== chatKey(this.context())) throw new Error('当前聊天没有待确认的保存。');
-    pending.round ??= this.history().find(item => item.id === pending.identity?.id) ?? { chatKey: pending.chatKey, ...pending.identity };
+    const startKey = pending.chatKey;
+    const isBatch = pending.kind === 'batch' && Array.isArray(pending.items);
+    this.busy = true;
+    this.onChange({ type: 'busy' });
     try {
-      await this.verifySave(this.context(), pending.round, pending.text, pending.before);
+      const c = this.context();
+      let serverData = null;
+      if (isBatch) {
+        if (!this.verifyBatchSave) throw new Error('当前环境不支持批量保存确认。');
+        serverData = await this.verifyBatchSave(c, pending, pending.expectedMeta, { serverBaseMeta: pending.serverBaseMeta, serverBaseMetaKnown: pending.serverBaseMetaKnown });
+      } else {
+        pending.round ??= this.history().find(item => item.id === pending.identity?.id) ?? { chatKey: pending.chatKey, ...pending.identity };
+        const mode = pending.mode ?? 'body';
+        const res = await this.verifySave(c, pending.round, pending.text, pending.before, false, {
+          mode,
+          serverBaseMeta: pending.serverBaseMeta,
+          serverBaseMetaKnown: pending.serverBaseMetaKnown,
+          expectedMeta: pending.expectedMeta,
+          hadPersistedUid: pending.items?.[0]?.hadPersistedUid,
+        });
+        serverData = res ?? null;
+      }
+      if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
+
+      // Check live local messages before aligning: NEVER overwrite third-party text C.
+      const items = pending.items ?? [];
+      for (const item of items) {
+        const msg = this._findLiveMessageForPending(this.context(), item);
+        if (!msg) continue;
+        const sid = swipeId(msg);
+        if (msg.mes !== item.after && msg.mes !== item.before) {
+          pending.status = 'diverged';
+          this.savePendingState();
+          throw new Error('检测到本地正文已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
+        }
+        if (Array.isArray(msg.swipes) && msg.swipes[sid] !== item.after && msg.swipes[sid] !== item.before && msg.swipes[sid] !== item.swipeText) {
+          pending.status = 'diverged';
+          this.savePendingState();
+          throw new Error('检测到本地回复版本已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
+        }
+      }
+
+      // Align local state with confirmed server state before releasing lock.
+      if (serverData?.metadata) {
+        this.context().chatMetadata[KEY] = clone(serverData.metadata[KEY] ?? this.context().chatMetadata[KEY]);
+      } else if (pending.expectedMeta) {
+        this.context().chatMetadata[KEY] = clone(pending.expectedMeta);
+      }
+      for (const item of items) {
+        const msg = this._findLiveMessageForPending(this.context(), item);
+        if (!msg) continue;
+        const sid = swipeId(msg);
+        msg.mes = item.after;
+        if (Array.isArray(msg.swipes)) msg.swipes[sid] = item.after;
+        if (item.messageUid) { msg.extra ??= {}; msg.extra[KEY] ??= {}; msg.extra[KEY].id = item.messageUid; }
+        this.context().updateMessageBlock(item.messageId, msg);
+      }
+      if (isBatch) this.runtimeRounds.clear();
+      const confirmedUids = items.map(it => it.messageUid).filter(Boolean);
+      this.updateServerBaseline(this.context(), this.context().chatMetadata?.[KEY] ?? null, confirmedUids);
       this.pendingSave = null;
       this.savePendingState();
-      this.onChange();
-      return 'saved';
+      return { status: 'saved', kind: isBatch ? 'batch' : 'single', scanId: pending.scanId ?? null, plan: pending };
     } catch (error) {
+      if (isDetectionCancelled(error)) throw error;
       if (error instanceof SaveConflictError && error.status === 'old') {
-        pending.restore?.();
-        this.syncRound(pending.round);
+        if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
+        // Check local live messages before rolling back to old text.
+        const items = pending.items ?? [];
+        for (const item of items) {
+          const msg = this._findLiveMessageForPending(this.context(), item);
+          if (!msg) continue;
+          const sid = swipeId(msg);
+          if (msg.mes !== item.after && msg.mes !== item.before) {
+            pending.status = 'diverged';
+            this.savePendingState();
+            throw new Error('服务器仍是旧稿，但本地正文已被外部修改；插件不会覆盖本地正文。');
+          }
+          if (Array.isArray(msg.swipes) && msg.swipes[sid] !== item.after && msg.swipes[sid] !== item.before && msg.swipes[sid] !== item.swipeText) {
+            pending.status = 'diverged';
+            this.savePendingState();
+            throw new Error('服务器仍是旧稿，但本地回复版本已被外部修改；插件不会覆盖。');
+          }
+        }
+        let clean = true;
+        if (typeof pending.restore === 'function') {
+          const result = pending.restore();
+          if (result === false) clean = false;
+        } else if (items.length) {
+          for (const item of items) {
+            const msg = this._findLiveMessageForPending(this.context(), item);
+            if (!msg) { clean = false; continue; }
+            if (!restoreMessageFields(msg, item.swipeId, item, item.after, { rollbackUid: true })) clean = false;
+            this.context().updateMessageBlock(item.messageId, msg);
+          }
+          const targetMeta = pending.serverBaseMetaKnown ? pending.serverBaseMeta : pending.localPreMeta;
+          if (targetMeta === null) delete this.context().chatMetadata[KEY];
+          else if (targetMeta !== undefined) this.context().chatMetadata[KEY] = clone(targetMeta);
+          if (pending.hadTainted) this.context().chatMetadata.tainted = pending.oldTainted;
+          else delete this.context().chatMetadata.tainted;
+          this.runtimeRounds.clear();
+        } else if (pending.round) {
+          // Fallback for legacy persisted single pendingSave without items array.
+          const m = this.context().chat[pending.round.messageId];
+          if (m && m.extra?.[KEY]?.id === pending.round.messageUid && m.mes === pending.text) {
+            m.mes = pending.before;
+            if (Array.isArray(m.swipes)) m.swipes[pending.round.swipeId] = pending.before;
+            this.context().updateMessageBlock(pending.round.messageId, m);
+          } else if (m && m.mes !== pending.before) {
+            clean = false;
+          }
+          if (pending.localPreMeta !== undefined) {
+            if (pending.localPreMeta === null) delete this.context().chatMetadata[KEY];
+            else this.context().chatMetadata[KEY] = clone(pending.localPreMeta);
+          }
+          this.runtimeRounds.clear();
+        }
+        if (!clean) {
+          pending.status = 'diverged';
+          this.savePendingState();
+          throw new Error('回滚时部分内容无法确认恢复，已保持冲突保护，请核对后选择以服务器为准。');
+        }
+        const metaAfter = this.context().chatMetadata?.[KEY] ?? null;
+        if (pending.serverBaseMetaKnown) this.updateServerBaseline(this.context(), pending.serverBaseMeta);
+        else this.serverBaseline = { chatKey: startKey, meta: clone(metaAfter), known: false };
         this.pendingSave = null;
         this.savePendingState();
-        this.onChange();
-        return 'old';
+        return { status: 'old', kind: isBatch ? 'batch' : 'single', scanId: pending.scanId ?? null, plan: pending };
       }
       if (error instanceof SaveConflictError && error.status === 'diverged') {
         pending.status = 'diverged';
         this.savePendingState();
-        this.onChange();
-        throw new Error('服务器正文与本地修改均不同。请复制当前建议并在酒馆中核对，插件不会继续覆盖。');
+        throw new Error('服务器正文与本地修改均不同。请复制当前建议并在酒馆中核对，或选择以服务器正文为准并解除锁定。');
       }
       throw new Error(`仍无法确认服务器状态：${error.message}`);
+    } finally {
+      this.busy = false;
+      this.onChange();
     }
+  }
+  async resolvePendingWithServer() {
+    if (this.busy) throw new Error('正在处理，请稍候。');
+    const pending = this.pendingSave;
+    if (!pending || pending.chatKey !== chatKey(this.context())) throw new Error('当前聊天没有待解除的保存冲突。');
+    const startKey = pending.chatKey;
+    this.busy = true;
+    this.onChange({ type: 'busy' });
+    try {
+      const c = this.context();
+      const { metadata, messages } = await fetchServerChat(c);
+      if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
+      const items = pending.items ?? [];
+      let canAlign = items.length > 0 && messages.length === c.chat.length;
+      if (canAlign) {
+        for (const item of items) {
+          const found = locateServerMessageForItem(messages, item);
+          if (found.state === 'missing' || found.state === 'ambiguous') { canAlign = false; break; }
+        }
+      }
+      let reloaded = false;
+      if (canAlign) {
+        for (const item of items) {
+          const found = locateServerMessageForItem(messages, item);
+          const localMsg = this._findLiveMessageForPending(c, item) ?? c.chat[found.index];
+          if (!localMsg) { canAlign = false; break; }
+          localMsg.mes = found.message.mes;
+          if (Array.isArray(found.message.swipes)) localMsg.swipes = clone(found.message.swipes);
+          if (found.message.extra && typeof found.message.extra === 'object') {
+            if (found.message.extra[KEY] !== undefined) { localMsg.extra ??= {}; localMsg.extra[KEY] = clone(found.message.extra[KEY]); }
+            else if (localMsg.extra?.[KEY]) delete localMsg.extra[KEY];
+          }
+          c.updateMessageBlock(found.index, localMsg);
+        }
+      }
+      if (!canAlign) {
+        const group = c.groupId !== undefined && c.groupId !== null && c.groupId !== false;
+        if (group && typeof c.openGroupChat === 'function') {
+          await c.openGroupChat(c.groupId, c.chatId);
+          reloaded = true;
+        } else if (!group && typeof c.openCharacterChat === 'function') {
+          await c.openCharacterChat(c.chatId);
+          reloaded = true;
+        } else {
+          c.chat = messages.map(m => clone(m));
+          reloaded = true;
+        }
+      }
+      if (metadata[KEY] === undefined) delete this.context().chatMetadata[KEY];
+      else this.context().chatMetadata[KEY] = clone(metadata[KEY]);
+      this.runtimeRounds.clear();
+      this.resetBaseline(this.context());
+      this.pendingSave = null;
+      this.savePendingState();
+      return { reloaded };
+    } finally {
+      this.busy = false;
+      this.onChange();
+    }
+  }
+  _findLiveMessageForPending(c, item) {
+    if (item.messageUid) {
+      const matches = (c.chat ?? []).filter(m => m?.extra?.[KEY]?.id === item.messageUid);
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1) return null;
+    }
+    const candidate = c.chat?.[item.messageId];
+    if (candidate && !item.hadPersistedUid && messageVersionKey(candidate, item.swipeId) === item.versionKey) return candidate;
+    return null;
+  }
+  _createRollbackGuard(c, items, preMeta, expectedMeta, hadTainted, oldTainted, { rollbackUid = false } = {}) {
+    return () => {
+      let clean = true;
+      for (const item of items) {
+        const m = item.liveMessage;
+        if (!m) { clean = false; continue; }
+        if (!restoreMessageFields(m, item.swipeId, item, item.after, { rollbackUid })) clean = false;
+        try { c.updateMessageBlock(item.messageId, m); } catch { clean = false; }
+      }
+      if (expectedMeta === null || sameJson(c.chatMetadata?.[KEY] ?? null, expectedMeta)) {
+        if (preMeta === null) delete c.chatMetadata[KEY];
+        else c.chatMetadata[KEY] = clone(preMeta);
+      } else if (!sameJson(c.chatMetadata?.[KEY] ?? null, preMeta)) {
+        clean = false;
+      }
+      if (hadTainted) c.chatMetadata.tainted = oldTainted;
+      else if (c.chatMetadata.tainted === true) delete c.chatMetadata.tainted;
+      this.runtimeRounds.clear();
+      return clean;
+    };
   }
   async finishReview(round) {
     this.assertIdle();
     this.target(round);
     if (!this.editable(round)) throw new Error('这轮结果已过期，请重新检测。');
-    const c = this.context(), previous = round.reviewed, selections = round.groups.map(g => g.selected);
-    let marked = false;
-    this.busy = true; this.onChange({ type: 'busy' });
-    try { await this.enqueueWrite(async () => {
-      this.target(round);
-      if (!this.editable(round)) throw new Error('这轮结果已过期，请重新检测。');
-      round.reviewed = true; round.groups.forEach(g => { g.selected = false; });
-      marked = true;
-      this.syncRound(round, true);
-      await c.saveChat(); await this.verifySave(c, round, round.expected);
-    }, round.chatKey); }
-    catch (error) {
-      if (marked && error instanceof SaveConflictError && error.status === 'old') { round.reviewed = previous; round.groups.forEach((g, i) => { g.selected = selections[i]; }); this.syncRound(round); }
-      else if (marked) { this.pendingSave = { chatKey: round.chatKey, round, text: round.expected, status: 'unconfirmed', restore: () => { round.reviewed = previous; round.groups.forEach((g, i) => { g.selected = selections[i]; }); } }; this.savePendingState(); }
+    const c = this.context();
+    const baseline = this.ensureServerBaseline(c);
+    const serverBaseMeta = clone(baseline.meta);
+    const serverBaseMetaKnown = Boolean(baseline.known);
+    const localPreMeta = clone(c.chatMetadata?.[KEY] ?? null);
+    const expectedPrevKey = textKey(round.expected);
+    const previous = {
+      reviewed: round.reviewed,
+      engineVersion: round.engineVersion,
+      reviewedRulesKey: round.reviewedRulesKey,
+      reviewedScopeKey: round.reviewedScopeKey,
+      expectedKey: round.expectedKey,
+      selections: round.groups.map(g => g.selected),
+    };
+    let marked = false, saveStarted = false, expectedMeta = null;
+    this.busy = true;
+    this.onChange({ type: 'busy' });
+    try {
+      await this.enqueueWrite(async () => {
+        const nowC = this.context();
+        this.target(round);
+        if (!this.editable(round)) throw new Error('这轮结果已过期，请重新检测。');
+        const settings = this.settings();
+        round.reviewed = true;
+        round.groups.forEach(g => { g.selected = false; });
+        stampReviewedMeta(round, {
+          engineVersion: ENGINE_VERSION,
+          rulesKey: rulesKey(settings),
+          scopeKey: scopeKey(normalizeScope(settings)),
+          expectedKey: textKey(round.expected),
+        });
+        marked = true;
+        this.syncRound(round, { touched: true, mode: 'commit', expectedPrevKey });
+        expectedMeta = clone(nowC.chatMetadata?.[KEY] ?? null);
+        saveStarted = true;
+        await nowC.saveChat();
+        await this.verifySave(nowC, round, round.expected, round.expected, false, {
+          mode: 'review-status',
+          serverBaseMeta,
+          serverBaseMetaKnown,
+          expectedMeta,
+          hadPersistedUid: this.isUidPersisted(nowC, round.messageUid),
+        });
+        this.updateServerBaseline(nowC, nowC.chatMetadata?.[KEY] ?? null, [round.messageUid]);
+      }, round.chatKey);
+    } catch (error) {
       if (isDetectionCancelled(error)) throw error;
+      const restore = () => {
+        round.reviewed = previous.reviewed;
+        round.engineVersion = previous.engineVersion;
+        round.reviewedRulesKey = previous.reviewedRulesKey;
+        round.reviewedScopeKey = previous.reviewedScopeKey;
+        round.expectedKey = previous.expectedKey;
+        round.groups.forEach((g, i) => { g.selected = previous.selections[i]; });
+        const metaNow = this.context().chatMetadata?.[KEY] ?? null;
+        if (expectedMeta === null || sameJson(metaNow, expectedMeta)) {
+          if (localPreMeta === null) delete this.context().chatMetadata[KEY];
+          else this.context().chatMetadata[KEY] = clone(localPreMeta);
+          this.runtimeRounds.set(round.id, round);
+          return true;
+        }
+        return false;
+      };
+      if (marked && (!saveStarted || (error instanceof SaveConflictError && error.status === 'old'))) {
+        const clean = restore();
+        if (!clean) {
+          this.pendingSave = { kind: 'single', mode: 'review-status', chatKey: round.chatKey, round, text: round.expected, before: round.expected, status: 'diverged', localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, restore };
+          this.savePendingState();
+        }
+      } else if (marked) {
+        this.pendingSave = {
+          kind: 'single',
+          mode: 'review-status',
+          chatKey: round.chatKey,
+          round,
+          text: round.expected,
+          before: round.expected,
+          status: error instanceof SaveConflictError && error.status === 'diverged' ? 'diverged' : 'unconfirmed',
+          localPreMeta,
+          serverBaseMeta,
+          serverBaseMetaKnown,
+          expectedMeta,
+          restore,
+        };
+        this.savePendingState();
+      }
       throw new Error(`未能确认审阅状态已保存。${error.message}`);
+    } finally {
+      this.busy = false;
+      this.onChange();
     }
-    finally { this.busy = false; this.onChange(); }
   }
-  async commit(round, { undo = false, automatic = false, signal } = {}) {
+  async commit(round, { undo = false, automatic = false, signal, beforeWrite } = {}) {
     this.assertIdle();
-    this.target(round);
-    if (!this.editable(round)) throw new Error('这轮结果已过期，请重新检测后再应用。');
-    const m = this.target(round), c = this.context(), before = m.mes, originalRound = clone(round), copy = clone(round);
-    if (typeof document !== 'undefined' && document.querySelector(`.mes[mesid="${round.messageId}"] .edit_textarea`)) throw new Error('这条消息正在酒馆正文中编辑，请先完成或取消编辑。');
-    const oldSwipes = clone(m.swipes), oldExtra = clone(m.extra), oldSwipeInfo = clone(m.swipe_info);
+    const allowEmpty = undo || (round?.expected === '' && Boolean(round?.undo));
+    this.target(round, round?.expected, { allowEmpty });
+    if (undo ? !this.canUndoRound(round) : !this.editable(round)) throw new Error('这轮结果已过期，请重新检测后再应用。');
+    const c = this.context();
+    const baseline = this.ensureServerBaseline(c);
+    const serverBaseMeta = clone(baseline.meta);
+    const serverBaseMetaKnown = Boolean(baseline.known);
+    const m0 = this.target(round, round.expected, { allowEmpty }), before = m0.mes, originalRound = clone(round), copy = clone(round);
+    if (isEditingInDom(round.messageId)) throw new Error('这条消息正在酒馆正文中编辑，请先完成或取消编辑。');
+    const settings = this.settings();
+    const collapseBlankLines = settings.collapseBlankLines !== false;
     let changed;
     if (undo) {
       if (!copy.undo) throw new Error('没有可以撤销的修改。');
       const operationId = newId(), time = Date.now();
       const reversals = copy.groups.flatMap((group, index) => {
         const previous = copy.undo.groups[index];
-        const before = group.applied ?? group.original, after = previous?.applied ?? previous?.original;
-        return before === after ? [] : [{ before, after, rule: '撤销上次应用', automatic: false, operationId, time }];
+        const prevText = group.applied ?? group.original, nextText = previous?.applied ?? previous?.original;
+        return prevText === nextText ? [] : [{ before: prevText, after: nextText, rule: '撤销上次应用', automatic: false, operationId, time }];
       });
       copy.expected = copy.undo.text;
       copy.groups = copy.undo.groups;
+      copy.blankLinePatches = copy.undo.blankLinePatches ?? [];
       copy.reviewed = copy.undo.reviewed;
       copy.log = [...(copy.log ?? []), ...reversals];
       copy.undo = null;
+      if (copy.reviewed) {
+        stampReviewedMeta(copy, { engineVersion: ENGINE_VERSION, rulesKey: rulesKey(settings), scopeKey: scopeKey(normalizeScope(settings)), expectedKey: textKey(copy.expected) });
+      }
       changed = 1;
     } else {
-      changed = applySelected(copy, { automatic });
+      changed = applySelected(copy, { automatic, collapseBlankLines });
       copy.reviewed = automatic ? !copy.groups.some(g => !g.kept && g.matches.some(m => !m.done)) : true;
+      if (copy.reviewed) {
+        stampReviewedMeta(copy, { engineVersion: ENGINE_VERSION, rulesKey: rulesKey(settings), scopeKey: scopeKey(normalizeScope(settings)), expectedKey: textKey(copy.expected) });
+      }
     }
     if (!changed) return 0;
+
+    const expectedPrevKey = textKey(before);
+    const hadPersistedUid = this.isUidPersisted(c, round.messageUid);
     this.busy = true;
     this.onChange({ type: 'busy' });
-    try { return await this.enqueueWrite(async () => {
-      let wroteBody = false, saveStarted = false;
-      try {
+    try {
+      return await this.enqueueWrite(async () => {
         if (signal?.aborted) throw new DetectionCancelledError();
-        if (this.target(round, before) !== m) throw new Error('正文身份已变化，请重新检测。');
-        if (!this.editable(round)) throw new Error('这轮结果已过期，请重新检测。');
-        m.mes = copy.expected;
-        wroteBody = true;
-        if (Array.isArray(m.swipes)) m.swipes[round.swipeId] = m.mes;
-        delete m.extra.token_count;
-        if (m.swipe_info?.[round.swipeId]?.extra) delete m.swipe_info[round.swipeId].extra.token_count;
-        c.chatMetadata.tainted = true;
-        Object.assign(round, copy);
-        this.syncRound(round, true);
-        c.updateMessageBlock(round.messageId, m);
-        // Emit the same edit/update events used by the built-in editor (cache invalidation).
-        await c.eventSource.emit(c.eventTypes.MESSAGE_EDITED, round.messageId);
-        if (chatKey(this.context()) !== round.chatKey || m.mes !== copy.expected) throw new Error('保存期间正文发生变化，请重新检测。');
-        if (c.eventTypes.MESSAGE_UPDATED) await c.eventSource.emit(c.eventTypes.MESSAGE_UPDATED, round.messageId);
-        if (chatKey(this.context()) !== round.chatKey || m.mes !== copy.expected) throw new Error('保存期间正文发生变化，请重新检测。');
-        saveStarted = true;
-        await c.saveChat();
-        // saveChat can swallow network failures; read back the current chat to verify.
-        await this.verifySave(c, round, m.mes, before);
-        return changed;
-      } catch (error) {
-        if (isDetectionCancelled(error)) throw error;
-        // Preserve the proposed draft and roll back only our own still-current text.
-        const restore = () => {
-          if (m.mes !== copy.expected || chatKey(this.context()) !== round.chatKey) return;
-          m.mes = before;
-          if (oldSwipes === undefined) delete m.swipes; else m.swipes = oldSwipes;
-          m.extra = oldExtra;
-          if (oldSwipeInfo === undefined) delete m.swipe_info; else m.swipe_info = oldSwipeInfo;
-          for (const key of Object.keys(round)) if (!Object.hasOwn(originalRound, key)) delete round[key];
-          Object.assign(round, originalRound);
-          c.updateMessageBlock(round.messageId, m);
+        if (typeof beforeWrite === 'function') await beforeWrite();
+        const liveC = this.context();
+        const m = this.target(round, before, { allowEmpty });
+        if (m !== m0 && !this.sameTarget({ chatKey: chatKey(liveC), message: m, messageUid: m.extra?.[KEY]?.id }, { chatKey: round.chatKey, message: m0, messageUid: round.messageUid })) {
+          throw new Error('正文身份已变化，请重新检测。');
+        }
+        if (undo ? !this.canUndoRound(round) : !this.editable(round)) throw new Error('这轮结果已过期，请重新检测。');
+        if (isEditingInDom(round.messageId)) throw new Error('这条消息正在酒馆正文中编辑，请先完成或取消编辑。');
+
+        const sid = round.swipeId;
+        const fieldSnap = snapshotMessageFields(m, sid);
+        const localPreMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
+        const hadTainted = Boolean(liveC.chatMetadata && Object.hasOwn(liveC.chatMetadata, 'tainted'));
+        const oldTainted = liveC.chatMetadata?.tainted;
+        const item = {
+          messageId: round.messageId,
+          messageUid: round.messageUid,
+          hadPersistedUid,
+          swipeId: sid,
+          versionKey: round.versionKey,
+          before,
+          after: copy.expected,
+          floorLabel: `${round.messageId}#`,
+          liveMessage: m,
+          ...fieldSnap,
         };
-        if (wroteBody && (!saveStarted || error instanceof SaveConflictError && error.status === 'old')) { restore(); this.syncRound(round); }
-        else if (wroteBody) { this.pendingSave = { chatKey: round.chatKey, round, text: copy.expected, before, status: error instanceof SaveConflictError && error.status === 'diverged' ? 'diverged' : 'unconfirmed', restore }; this.savePendingState(); }
-        throw new Error(`未能确认保存成功，修改建议仍保留。${error.message}`);
+        let wroteBody = false, saveStarted = false, expectedMeta = null;
+        const rollback = () => {
+          const clean = this._createRollbackGuard(liveC, [item], localPreMeta, expectedMeta, hadTainted, oldTainted, { rollbackUid: false })();
+          if (clean) {
+            for (const k of Object.keys(round)) if (!Object.hasOwn(originalRound, k)) delete round[k];
+            Object.assign(round, originalRound);
+            this.runtimeRounds.set(round.id, round);
+          }
+          return clean;
+        };
+        try {
+          wroteBody = true;
+          m.mes = copy.expected;
+          if (Array.isArray(m.swipes)) m.swipes[sid] = m.mes;
+          if (m.extra) delete m.extra.token_count;
+          if (m.swipe_info?.[sid]?.extra) delete m.swipe_info[sid].extra.token_count;
+          liveC.chatMetadata.tainted = true;
+          Object.assign(round, copy);
+          this.syncRound(round, { touched: true, mode: 'commit', expectedPrevKey });
+          expectedMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
+          const expectedMetaJson = JSON.stringify(expectedMeta);
+
+          liveC.updateMessageBlock(round.messageId, m);
+          const assertStable = () => {
+            if (chatKey(this.context()) !== round.chatKey) throw new Error('保存期间聊天已切换，请重新检测。');
+            const nowM = this.target(round, copy.expected, { allowEmpty: true });
+            if (nowM !== m || m.mes !== copy.expected || !hasConsistentSwipe(m, sid, copy.expected) || JSON.stringify(this.context().chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
+              throw new Error('保存期间正文发生变化，请重新检测。');
+            }
+          };
+          await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_EDITED, round.messageId);
+          assertStable();
+          if (liveC.eventTypes.MESSAGE_UPDATED) {
+            await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_UPDATED, round.messageId);
+            assertStable();
+          }
+
+          saveStarted = true;
+          await liveC.saveChat();
+          await this.verifySave(liveC, round, m.mes, before, false, {
+            mode: 'body',
+            serverBaseMeta,
+            serverBaseMetaKnown,
+            expectedMeta,
+            hadPersistedUid,
+          });
+          this.updateServerBaseline(liveC, liveC.chatMetadata?.[KEY] ?? null, [round.messageUid]);
+          return changed;
+        } catch (error) {
+          if (isDetectionCancelled(error)) {
+            if (wroteBody && !saveStarted) rollback();
+            throw error;
+          }
+          if (wroteBody && (!saveStarted || (error instanceof SaveConflictError && error.status === 'old'))) {
+            const clean = rollback();
+            if (!clean) {
+              this.pendingSave = {
+                kind: 'single', mode: 'body', chatKey: round.chatKey, round, text: copy.expected, before, undo,
+                status: 'diverged', localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, hadTainted, oldTainted,
+                items: [item], restore: rollback,
+              };
+              this.savePendingState();
+            }
+          } else if (wroteBody) {
+            this.pendingSave = {
+              kind: 'single', mode: 'body', chatKey: round.chatKey, round, text: copy.expected, before, undo,
+              status: error instanceof SaveConflictError && error.status === 'diverged' ? 'diverged' : 'unconfirmed',
+              localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, hadTainted, oldTainted,
+              items: [item], restore: rollback,
+            };
+            this.savePendingState();
+          }
+          throw new Error(`未能确认保存成功，修改建议仍保留。${error.message}`);
+        }
+      }, round.chatKey);
+    } finally {
+      this.busy = false;
+      this.onChange();
+    }
+  }
+  async commitBatch(batchScan, { undo = false, undoBatch = null, signal } = {}) {
+    this.assertIdle();
+    const c = this.context();
+    const settings = this.settings();
+    if (!batchScan || batchScan.chatKey !== chatKey(c)) throw new Error('聊天已切换，请重新进行批量检测。');
+    if (!undo) {
+      if (settings.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
+      if (batchScan.engineVersion !== ENGINE_VERSION || batchScan.rulesKey !== rulesKey(settings) || batchScan.scopeKey !== scopeKey(normalizeScope(settings))) {
+        throw new Error('规则或检测范围已变化，请重新检测后再应用。');
       }
-    }, round.chatKey); } finally { this.busy = false; this.onChange(); }
+    } else if (!undoBatch?.items?.length) {
+      throw new Error('没有可以撤销的批量修改。');
+    }
+
+    const collapseBlankLines = settings.collapseBlankLines !== false;
+    const rKey = rulesKey(settings), sKey = scopeKey(normalizeScope(settings));
+    const planItems = [];
+    const baseline = this.ensureServerBaseline(c);
+    const serverBaseMeta = clone(baseline.meta);
+    const serverBaseMetaKnown = Boolean(baseline.known);
+
+    if (undo) {
+      for (const u of undoBatch.items) {
+        planItems.push({
+          sectionId: u.sectionId,
+          target: clone(u.target),
+          messageUid: u.messageUid,
+          hadPersistedUid: true,
+          swipeId: u.swipeId,
+          versionKey: u.versionKey,
+          before: u.after,
+          after: u.before,
+          prevReviewState: clone(u.prevReviewState),
+          previousGroups: clone(u.previousGroups),
+          previousReviewed: u.previousReviewed,
+          previousBlankLinePatches: clone(u.previousBlankLinePatches ?? []),
+          floorLabel: u.floorLabel,
+          logEntries: u.reversals ?? [{ before: u.after, after: u.before, rule: '撤销上次批量应用', automatic: false, operationId: newId(), time: Date.now() }],
+          summary: u.summary,
+        });
+      }
+    } else {
+      const existingRounds = c.chatMetadata?.[KEY]?.rounds ?? [];
+      for (const section of batchScan.sections ?? []) {
+        const copy = clone(section.round);
+        const before = copy.expected;
+        const count = applySelected(copy, { automatic: false, collapseBlankLines });
+        if (!count) continue;
+        const uid = section.target.messageUid ?? section.message?.extra?.[KEY]?.id ?? newId();
+        const hadPersistedUid = this.isUidPersisted(c, section.target.messageUid);
+        const existingHist = existingRounds.findLast(item => (item.messageUid || '') === uid && item.versionKey === section.versionKey);
+        const prevReviewState = existingHist ? {
+          existed: true,
+          reviewed: Boolean(existingHist.reviewed),
+          engineVersion: existingHist.engineVersion ?? null,
+          reviewedRulesKey: existingHist.reviewedRulesKey ?? existingHist.rulesKey ?? null,
+          reviewedScopeKey: existingHist.reviewedScopeKey ?? (existingHist.scope !== undefined ? scopeKey(existingHist.scope) : null),
+          expectedKey: existingHist.expectedKey ?? null,
+        } : {
+          existed: false,
+          reviewed: false,
+          engineVersion: null,
+          reviewedRulesKey: null,
+          reviewedScopeKey: null,
+          expectedKey: null,
+        };
+        const newLogEntries = (copy.log ?? []).slice(section.round.log?.length ?? 0);
+        const reversals = [];
+        for (const group of copy.groups) {
+          const prevG = section.round.groups[group.id];
+          const prevText = group.applied ?? group.original;
+          const nextText = prevG?.applied ?? prevG?.original;
+          if (prevText !== nextText) reversals.push({ before: prevText, after: nextText, rule: '撤销上次批量应用', automatic: false, operationId: newId(), time: Date.now() });
+        }
+        planItems.push({
+          sectionId: section.id,
+          target: { chatKey: batchScan.chatKey, message: section.message, messageUid: section.target.messageUid ?? null },
+          messageUid: uid,
+          hadPersistedUid,
+          swipeId: section.swipeId,
+          versionKey: section.versionKey,
+          before,
+          after: copy.expected,
+          nextRound: copy,
+          prevReviewState,
+          previousGroups: clone(section.round.groups),
+          previousReviewed: Boolean(section.round.reviewed),
+          previousBlankLinePatches: clone(section.round.blankLinePatches ?? []),
+          reversals,
+          logEntries: newLogEntries,
+          summary: { count: copy.count ?? 0, fields: copy.groups?.length ?? 0 },
+        });
+      }
+    }
+    if (!planItems.length) return { changed: 0, plan: null };
+
+    this.busy = true;
+    this.onChange({ type: 'busy' });
+    try {
+      return await this.enqueueWrite(async () => {
+        if (signal?.aborted) throw new DetectionCancelledError();
+        const liveC = this.context();
+        const liveSettings = this.settings();
+        if (chatKey(liveC) !== batchScan.chatKey) throw new Error('聊天已切换，请重新检测。');
+        if (!undo) {
+          if (liveSettings.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
+          if (batchScan.engineVersion !== ENGINE_VERSION || batchScan.rulesKey !== rulesKey(liveSettings) || batchScan.scopeKey !== scopeKey(normalizeScope(liveSettings))) {
+            throw new Error('规则或检测范围已变化，请重新检测后再应用。');
+          }
+        }
+
+        // Full pre-check across ALL floors before any mutation.
+        const resolvedItems = [];
+        for (const p of planItems) {
+          let loc;
+          try {
+            loc = locateMessageTarget(liveC.chat, { ...p.target, messageUid: (p.target.messageUid || p.hadPersistedUid) ? p.messageUid : null }, { allowEmpty: undo });
+          } catch (err) {
+            throw new Error(`${p.floorLabel ?? ''} 身份校验失败：${err.message}`);
+          }
+          const { messageId, message: m } = loc;
+          const sid = swipeId(m);
+          if (sid !== p.swipeId || messageVersionKey(m, sid) !== p.versionKey || m.mes !== p.before || !hasConsistentSwipe(m, sid, p.before)) {
+            throw new Error(`${messageId}# 正文或回复版本已变化，整批未写入，请重新检测。`);
+          }
+          if (isEditingInDom(messageId)) {
+            throw new Error(`${messageId}# 正在酒馆正文中编辑，请先完成或取消编辑。`);
+          }
+          resolvedItems.push({
+            ...p,
+            messageId,
+            floorLabel: `${messageId}#`,
+            liveMessage: m,
+            ...snapshotMessageFields(m, sid),
+          });
+        }
+
+        const localPreMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
+        const hadTainted = Boolean(liveC.chatMetadata && Object.hasOwn(liveC.chatMetadata, 'tainted'));
+        const oldTainted = liveC.chatMetadata?.tainted;
+        const nowTs = Date.now();
+        let wroteBody = false, saveStarted = false, expectedMeta = null;
+
+        const rollback = this._createRollbackGuard(liveC, resolvedItems, localPreMeta, null, hadTainted, oldTainted, { rollbackUid: true });
+        const runRollback = () => this._createRollbackGuard(liveC, resolvedItems, localPreMeta, expectedMeta, hadTainted, oldTainted, { rollbackUid: true })();
+
+        try {
+          wroteBody = true;
+          const batchRecords = [];
+          for (const item of resolvedItems) {
+            const m = item.liveMessage;
+            const sid = item.swipeId;
+            m.mes = item.after;
+            if (Array.isArray(m.swipes)) m.swipes[sid] = m.mes;
+            m.extra ??= {};
+            m.extra[KEY] ??= {};
+            m.extra[KEY].id = item.messageUid;
+            delete m.extra.token_count;
+            if (m.swipe_info?.[sid]?.extra) delete m.swipe_info[sid].extra.token_count;
+
+            let revState;
+            if (undo) {
+              const pr = item.prevReviewState;
+              const canRestoreReviewed = Boolean(
+                pr?.existed && pr.reviewed && pr.engineVersion && pr.reviewedRulesKey && pr.reviewedScopeKey && pr.expectedKey === textKey(item.after)
+              );
+              revState = canRestoreReviewed
+                ? { reviewed: true, engineVersion: pr.engineVersion, reviewedRulesKey: pr.reviewedRulesKey, reviewedScopeKey: pr.reviewedScopeKey }
+                : { reviewed: false, engineVersion: null, reviewedRulesKey: null, reviewedScopeKey: null };
+            } else {
+              revState = { reviewed: true, engineVersion: ENGINE_VERSION, reviewedRulesKey: rKey, reviewedScopeKey: sKey };
+            }
+            batchRecords.push({
+              id: newId(),
+              chatKey: batchScan.chatKey,
+              messageUid: item.messageUid,
+              messageId: item.messageId,
+              swipeId: sid,
+              versionKey: item.versionKey,
+              expectedKey: textKey(item.after),
+              time: nowTs,
+              touchedAt: nowTs,
+              ...revState,
+              summary: item.summary,
+              log: item.logEntries,
+            });
+          }
+
+          liveC.chatMetadata.tainted = true;
+          liveC.chatMetadata[KEY] ??= { formatVersion: HISTORY_FORMAT_VERSION, total: 0, rounds: [] };
+          const existingRounds = liveC.chatMetadata[KEY].rounds ?? [];
+          const pinnedFloors = this.protectedFloors(existingRounds);
+          // Also remove affected rounds from runtimeRounds before merging so persistDraft never overwrites them.
+          const affectedKeys = new Set(resolvedItems.map(it => `${it.messageUid}:${it.versionKey}`));
+          for (const [rid, rr] of [...this.runtimeRounds.entries()]) {
+            if (affectedKeys.has(`${rr.messageUid}:${rr.versionKey}`)) this.runtimeRounds.delete(rid);
+          }
+          liveC.chatMetadata[KEY] = {
+            ...liveC.chatMetadata[KEY],
+            formatVersion: HISTORY_FORMAT_VERSION,
+            rounds: mergeBatchHistory(existingRounds, batchRecords, { pinnedFloors }),
+          };
+          expectedMeta = clone(liveC.chatMetadata[KEY]);
+          const expectedMetaJson = JSON.stringify(expectedMeta);
+
+          for (const item of resolvedItems) {
+            liveC.updateMessageBlock(item.messageId, item.liveMessage);
+          }
+          const assertAllStable = () => {
+            if (chatKey(this.context()) !== batchScan.chatKey) throw new Error('保存期间聊天已切换，整批已中止。');
+            if (JSON.stringify(this.context().chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
+              throw new Error('保存期间历史元数据发生变化，整批已中止。');
+            }
+            for (const item of resolvedItems) {
+              const loc = locateMessageTarget(this.context().chat, { messageUid: item.messageUid }, { allowEmpty: true });
+              if (loc.message !== item.liveMessage || loc.message.mes !== item.after || messageVersionKey(loc.message, item.swipeId) !== item.versionKey || !hasConsistentSwipe(loc.message, item.swipeId, item.after)) {
+                throw new Error(`${item.floorLabel} 保存期间正文发生变化，整批已中止。`);
+              }
+            }
+          };
+          for (const item of resolvedItems) {
+            await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_EDITED, item.messageId);
+            assertAllStable();
+            if (liveC.eventTypes.MESSAGE_UPDATED) {
+              await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_UPDATED, item.messageId);
+              assertAllStable();
+            }
+          }
+
+          saveStarted = true;
+          await liveC.saveChat();
+          if (this.verifyBatchSave) {
+            await this.verifyBatchSave(liveC, { items: resolvedItems }, expectedMeta, { serverBaseMeta, serverBaseMetaKnown });
+          } else {
+            throw new Error('当前环境未配置批量保存校验器。');
+          }
+          this.updateServerBaseline(liveC, liveC.chatMetadata?.[KEY] ?? null, resolvedItems.map(it => it.messageUid));
+          return { changed: resolvedItems.length, plan: { kind: 'batch', scanId: batchScan.id, undo, items: resolvedItems } };
+        } catch (error) {
+          if (isDetectionCancelled(error)) {
+            if (wroteBody && !saveStarted) runRollback();
+            throw error;
+          }
+          if (wroteBody && (!saveStarted || (error instanceof SaveConflictError && error.status === 'old'))) {
+            const clean = expectedMeta === null ? rollback() : runRollback();
+            if (!clean) {
+              this.pendingSave = {
+                kind: 'batch', mode: 'body', chatKey: batchScan.chatKey, scanId: batchScan.id, undo,
+                status: 'diverged', localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, hadTainted, oldTainted,
+                items: resolvedItems, restore: runRollback,
+              };
+              this.savePendingState();
+            }
+          } else if (wroteBody) {
+            this.pendingSave = {
+              kind: 'batch', mode: 'body', chatKey: batchScan.chatKey, scanId: batchScan.id, undo,
+              status: error instanceof SaveConflictError && error.status === 'diverged' ? 'diverged' : 'unconfirmed',
+              localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, hadTainted, oldTainted,
+              items: resolvedItems, restore: runRollback,
+            };
+            this.savePendingState();
+          }
+          throw new Error(`未能确认批量保存成功，修改建议仍保留。${error.message}`);
+        }
+      }, batchScan.chatKey);
+    } finally {
+      this.busy = false;
+      this.onChange();
+    }
   }
   selectedCount(round) { return round?.groups.filter(g => g.selected && ready(g)).length ?? 0; }
 }
 
-export async function verifyChatSave(c, round, text, before, requireRecord = false) {
-  const group = c.groupId !== undefined && c.groupId !== null && c.groupId !== false;
-  const character = c.characters?.[c.characterId];
-  const body = group ? { id: c.chatId } : { ch_name: character?.name, file_name: c.chatId, avatar_url: character?.avatar };
-  const response = await fetch(group ? '/api/chats/group/get' : '/api/chats/get', {
-    method: 'POST', headers: c.getRequestHeaders(), cache: 'no-store', body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok) throw new Error('无法读取已保存的聊天，请检查网络。');
-  const saved = await response.json();
-  const metadata = saved.find?.(item => item.chat_metadata)?.chat_metadata;
+export async function verifyChatSave(c, round, text, before, requireRecord = false, options = {}) {
+  const { metadata, messages } = await fetchServerChat(c);
   const expectedRecord = c.chatMetadata?.[KEY]?.rounds?.find(item => item.id === round.id);
   const savedRecord = metadata?.[KEY]?.rounds?.find(item => item.id === round.id);
-  const recordMatches = expectedRecord && savedRecord &&
-    JSON.stringify(savedRecord) === JSON.stringify(expectedRecord) &&
-    JSON.stringify(expectedRecord) === JSON.stringify(compactRound(round)) &&
-    JSON.stringify(metadata[KEY]) === JSON.stringify(c.chatMetadata[KEY]);
+  const recordMatches = Boolean(expectedRecord && savedRecord) &&
+    sameJson(savedRecord, expectedRecord) &&
+    sameJson(expectedRecord, compactRound(round)) &&
+    sameJson(metadata?.[KEY], c.chatMetadata?.[KEY]);
   if (requireRecord) {
     if (!recordMatches) throw new SaveConflictError('old', '服务器尚未保存这次检测记录或草稿状态。');
-    return;
+    return { metadata, messages };
   }
-  const messages = Array.isArray(saved) ? saved.filter(m => typeof m.mes === 'string') : [];
+
+  const mode = options.mode ?? (before === undefined ? 'review-status' : 'body');
+  const hasBase = Object.hasOwn(options, 'serverBaseMetaKnown');
+  const serverBaseKnown = hasBase ? Boolean(options.serverBaseMetaKnown) : true;
+  const serverBaseMeta = hasBase ? options.serverBaseMeta : undefined;
+  const serverMetaMatchesBase = hasBase ? (serverBaseKnown && sameJson(metadata?.[KEY] ?? null, serverBaseMeta ?? null)) : true;
+
   const m = messages[round.messageId];
-  if (!m || m.extra?.[KEY]?.id !== round.messageUid || swipeId(m) !== round.swipeId) throw new SaveConflictError('diverged', '服务器消息身份或回复版本已变化。');
-  if (m.mes !== text || Array.isArray(m.swipes) && m.swipes[round.swipeId] !== text) throw new SaveConflictError(m.mes === before ? 'old' : 'diverged', '服务器仍是另一版正文。');
-  if (!recordMatches) throw new SaveConflictError('old', '服务器尚未保存这次操作记录或审阅状态。');
+  if (!m) throw new SaveConflictError('diverged', '服务器消息已不存在。');
+  if (m.extra?.[KEY]?.id !== round.messageUid) {
+    const canOldNoUid = !options.hadPersistedUid && !m.extra?.[KEY]?.id && swipeId(m) === round.swipeId && messageVersionKey(m, round.swipeId) === round.versionKey && m.mes === before && hasConsistentSwipe(m, round.swipeId, before);
+    if (canOldNoUid && serverMetaMatchesBase) throw new SaveConflictError('old', '服务器尚未保存这次修改。');
+    throw new SaveConflictError('diverged', '服务器消息身份已变化。');
+  }
+  const sid = swipeId(m);
+  if (sid !== round.swipeId || (round.versionKey && messageVersionKey(m, sid) !== round.versionKey)) {
+    throw new SaveConflictError('diverged', '服务器消息回复版本已变化。');
+  }
+
+  if (mode === 'review-status') {
+    if (m.mes !== text || !hasConsistentSwipe(m, sid, text)) {
+      throw new SaveConflictError('diverged', '服务器正文已变化。');
+    }
+    if (recordMatches) return { metadata, messages };
+    if (serverMetaMatchesBase) throw new SaveConflictError('old', '服务器尚未保存这次审阅状态。');
+    throw new SaveConflictError('diverged', '服务器历史记录已分歧。');
+  }
+
+  // mode === 'body'
+  if (m.mes === text && hasConsistentSwipe(m, sid, text)) {
+    if (recordMatches) return { metadata, messages };
+    throw new SaveConflictError('diverged', '服务器已保存新正文，但历史记录不一致或缺失。');
+  }
+  if (m.mes === before && hasConsistentSwipe(m, sid, before)) {
+    if (serverMetaMatchesBase) throw new SaveConflictError('old', '服务器仍是另一版正文。');
+    throw new SaveConflictError('diverged', '服务器正文仍是旧稿，但历史元数据不一致。');
+  }
+  throw new SaveConflictError('diverged', '服务器正文或回复版本存在分歧。');
+}
+
+export async function verifyBatchChatSave(c, plan, expectedMeta, { serverBaseMeta, serverBaseMetaKnown = false } = {}) {
+  const { metadata, messages } = await fetchServerChat(c);
+  const items = plan?.items ?? [];
+  if (!items.length) return { metadata, messages };
+  const serverMeta = metadata?.[KEY] ?? null;
+  const metaIsExpected = sameJson(serverMeta, expectedMeta ?? null);
+  const metaIsBase = Boolean(serverBaseMetaKnown) && sameJson(serverMeta, serverBaseMeta ?? null);
+
+  let allAfter = true, allBefore = true;
+  for (const item of items) {
+    const loc = locateServerMessageForItem(messages, item);
+    if (loc.state === 'missing' || loc.state === 'ambiguous') {
+      throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器消息缺失或身份不唯一。`);
+    }
+    const m = loc.message;
+    const sid = swipeId(m);
+    if (sid !== item.swipeId || messageVersionKey(m, sid) !== item.versionKey) {
+      throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器回复版本已变化。`);
+    }
+    const isAfter = loc.state === 'found' && m.mes === item.after && hasConsistentSwipe(m, sid, item.after);
+    const isBefore = m.mes === item.before && hasConsistentSwipe(m, sid, item.before);
+    if (!isAfter) allAfter = false;
+    if (!isBefore) allBefore = false;
+    if (!isAfter && !isBefore) {
+      throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器正文已出现第三方修改。`);
+    }
+  }
+  if (allAfter && metaIsExpected) return { metadata, messages };
+  if (allBefore && metaIsBase) throw new SaveConflictError('old', '服务器仍为修改前旧稿。');
+  throw new SaveConflictError('diverged', '服务器与本地保存状态出现混合或元数据分歧。');
 }

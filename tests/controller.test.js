@@ -116,7 +116,7 @@ test('an uncertain save holds local edits and blocks another write until server 
   assert.notEqual(f.ctx.chat[0].mes, original); assert.equal(f.ctl.pendingSave.status, 'unconfirmed');
   await assert.rejects(f.ctl.commit(r), /尚未确认/);
   f.ctl.verifySave = async () => { throw new SaveConflictError('old', '服务器仍为原文'); };
-  assert.equal(await f.ctl.confirmPendingSave(), 'old');
+  assert.equal((await f.ctl.confirmPendingSave()).status, 'old');
   assert.equal(f.ctx.chat[0].mes, original); assert.ok(r.groups[0].selected);
 });
 test('round counts survive apply/rescan; auto events deduplicate and old rounds are read-only', async () => {
@@ -365,4 +365,78 @@ test('one floor holds stable swipe versions while repeated detection updates its
   assert.equal(reused.version, 3);
   assert.deepEqual(f.ctl.history().map(item => item.version), [1, 2, 3]);
   assert.equal(new Set(f.ctl.history().map(item => item.messageUid)).size, 1);
+});
+
+test('freshRound rejects same-slot regenerated versionKey and verifyChatSave marks body-new-meta-old as diverged', async t => {
+  const f = fixture(), m = f.ctx.chat[0];
+  m.swipe_info = [{ gen_started: 'a' }, { gen_started: 'b' }];
+  const r = await f.ctl.detect(0);
+  const target = f.ctl.captureTarget(0);
+  assert.equal(f.ctl.freshRound(target)?.id, r.id);
+  m.swipe_info[1].gen_started = 'b-regenerated';
+  assert.equal(f.ctl.freshRound(target), null);
+
+  m.swipe_info[1].gen_started = 'b';
+  f.ctx.characters = [{ name: '测试', avatar: 'demo.png' }];
+  f.ctx.getRequestHeaders = () => ({});
+  const proposed = m.mes.replace('极其', '');
+  const oldMeta = { [KEY]: { formatVersion: 2, total: 0, rounds: [] } };
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    json: async () => [{ chat_metadata: oldMeta }, { ...structuredClone(m), mes: proposed, swipes: ['另一个版本。', proposed] }],
+  }));
+  await assert.rejects(
+    verifyChatSave(f.ctx, r, proposed, m.mes, false, { mode: 'body', serverBaseMeta: oldMeta[KEY], serverBaseMetaKnown: true }),
+    error => error instanceof SaveConflictError && error.status === 'diverged',
+  );
+});
+
+test('confirmPendingSave turns diverged instead of overwriting third-party local text C', async () => {
+  const f = fixture(), r = await f.ctl.detect(0);
+  const before = f.ctx.chat[0].mes;
+  f.fail();
+  await assert.rejects(f.ctl.commit(r), /未能确认保存/);
+  assert.equal(f.ctl.pendingSave.status, 'unconfirmed');
+  f.ctx.chat[0].mes = '用户在原生编辑器改成了C。';
+  f.ctx.chat[0].swipes[1] = f.ctx.chat[0].mes;
+  f.ctl.verifySave = async () => ({ metadata: structuredClone(f.ctx.chatMetadata) });
+  await assert.rejects(f.ctl.confirmPendingSave(), /本地正文已被其他操作修改/);
+  assert.equal(f.ctl.pendingSave.status, 'diverged');
+  assert.equal(f.ctx.chat[0].mes, '用户在原生编辑器改成了C。');
+  assert.notEqual(f.ctx.chat[0].mes, before);
+});
+
+test('ten pinned manual-edit floors reject detecting an eleventh floor without mutating UID', async () => {
+  const f = fixture();
+  f.ctx.chat = Array.from({ length: 11 }, (_, i) => ({ is_user: false, mes: `第${i}层极其疲惫。`, swipe_id: 0, swipes: [`第${i}层极其疲惫。`], extra: {} }));
+  for (let i = 0; i < 10; i++) {
+    const r = await f.ctl.detect(i);
+    r.groups[0].manual = true;
+    r.groups[0].draft = `手改${i}`;
+    r.groups[0].userEdited = true;
+    f.ctl.syncRound(r);
+  }
+  await assert.rejects(f.ctl.detect(10), /已有 10 个楼层保留未应用的手工修改或草稿/);
+  assert.equal(f.ctx.chat[10].extra?.[KEY]?.id, undefined);
+});
+
+test('single-floor delete-entire-reply remains undoable after reload', async () => {
+  const f = fixture();
+  f.ctx.chat[0].mes = '只有这一句极其多余。';
+  f.ctx.chat[0].swipes = ['只有这一句极其多余。'];
+  f.ctx.chat[0].swipe_id = 0;
+  const r = await f.ctl.detect(0);
+  r.groups[0].manual = true;
+  r.groups[0].draft = '';
+  r.groups[0].selected = true;
+  await f.ctl.commit(r);
+  assert.equal(f.ctx.chat[0].mes, '');
+  assert.equal(f.ctl.hasUndoableRound(f.ctx.chat[0]), true);
+  assert.equal(f.ctl.latestReply({ allowUndoable: true }), 0);
+
+  const reloaded = new RevisionController(() => f.ctx, async () => {});
+  const loadedRound = reloaded.history()[0];
+  assert.equal(reloaded.canUndoRound(loadedRound), true);
+  await reloaded.commit(loadedRound, { undo: true });
+  assert.equal(f.ctx.chat[0].mes, '只有这一句极其多余。');
 });

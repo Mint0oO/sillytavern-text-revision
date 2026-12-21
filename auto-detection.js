@@ -1,4 +1,8 @@
-import { chatKey, isReply, swipeId, isDetectionCancelled } from './controller.js';
+import { chatKey, isReply, swipeId, messageVersionKey, hasConsistentSwipe, isDetectionCancelled } from './controller.js';
+
+class AutoCommitDeferredError extends Error {
+  constructor() { super('面板已打开，自动应用已延后。'); this.name = 'AutoCommitDeferredError'; }
+}
 
 // Completion signals are debounced. While the main panel is open, one latest
 // completed reply is retained and processed only after that panel closes.
@@ -8,7 +12,7 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
   let activeDetection = null;
   const on = (type, callback) => { if (types[type]) ctx.eventSource.on(types[type], callback); };
   const enabled = () => c.settings().enabled !== false && c.settings().autoScan;
-  const sameSnapshot = (left, right) => Boolean(left && right && left.key === right.key && left.message === right.message && left.text === right.text && left.swipe === right.swipe);
+  const sameSnapshot = (left, right) => Boolean(left && right && left.key === right.key && left.message === right.message && left.text === right.text && left.swipe === right.swipe && left.versionKey === right.versionKey);
   const clearTimer = () => { clock.clearTimeout(timer); timer = null; };
   const clear = () => {
     epoch++;
@@ -26,20 +30,23 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
   const snapshotFor = id => {
     const context = c.context(), messageId = Number(id), message = context.chat[messageId];
     if (!enabled() || messageId !== c.latestReply() || !isReply(message)) return null;
-    return { key: chatKey(context), target: c.captureTarget(messageId), message, text: message.mes, swipe: swipeId(message), epoch };
+    const sid = swipeId(message);
+    if (!hasConsistentSwipe(message, sid, message.mes)) return null;
+    return { key: chatKey(context), target: c.captureTarget(messageId), message, text: message.mes, swipe: sid, versionKey: messageVersionKey(message, sid), epoch };
   };
   const liveId = snapshot => {
     if (!snapshot || snapshot.epoch !== epoch || snapshot.key !== chatKey(c.context()) || !enabled()) return -1;
     let messageId;
     try { messageId = c.resolveTarget(snapshot.target); } catch { return -1; }
     const message = c.context().chat[messageId];
-    return messageId === c.latestReply() && message.mes === snapshot.text && swipeId(message) === snapshot.swipe ? messageId : -1;
+    const sid = swipeId(message);
+    return messageId === c.latestReply() && message.mes === snapshot.text && sid === snapshot.swipe && messageVersionKey(message, sid) === snapshot.versionKey && hasConsistentSwipe(message, sid, message.mes) ? messageId : -1;
   };
   const markHandled = snapshot => {
     let messageId = -1;
     try { messageId = c.resolveTarget(snapshot.target); } catch { /* The result will not be scheduled again once its target is gone. */ }
     const message = c.context().chat[messageId];
-    handled = message ? { ...snapshot, message, target: c.captureTarget(messageId), text: message.mes, swipe: swipeId(message) } : snapshot;
+    handled = message ? { ...snapshot, message, target: c.captureTarget(messageId), text: message.mes, swipe: swipeId(message), versionKey: messageVersionKey(message, swipeId(message)) } : snapshot;
   };
   const schedule = (id, type) => {
     // A first greeting can be rendered while a chat is merely loading; it is not a newly completed generation.
@@ -48,6 +55,7 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
     if (!snapshot || sameSnapshot(snapshot, handled)) return;
     if (ui.isMainOpen()) {
       deferred = { ...snapshot, reveal: true };
+      readyToShow = null;
       pending = null;
       clearTimer();
       return;
@@ -68,20 +76,47 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
     const messageId = liveId(snapshot);
     if (messageId < 0) return;
     if (ui.isMainOpen()) { deferred = { ...snapshot, reveal: true }; return; }
+    const initialMsg = c.context().chat[messageId];
+    if (ui.hasProtectedFloorEdits?.(initialMsg)) { markHandled(snapshot); return; }
     running = true;
     activeDetection = new AbortController();
     try {
       let round = await c.detect(messageId, { auto: true, persist: false, signal: activeDetection.signal });
-      round ??= c.freshRound(snapshot.target);
-      if (snapshot.epoch !== epoch || snapshot.key !== chatKey(c.context()) || !round || !enabled()) return;
+      const liveAfterDetectId = liveId(snapshot);
+      if (snapshot.epoch !== epoch || snapshot.key !== chatKey(c.context()) || !enabled() || liveAfterDetectId < 0) return;
+      const liveAfterDetectMsg = c.context().chat[liveAfterDetectId];
+      if (ui.hasProtectedFloorEdits?.(liveAfterDetectMsg)) { markHandled(snapshot); return; }
+      if (!round) {
+        round = c.freshRound(snapshot.target);
+        if (!round || round.reviewed) { markHandled(snapshot); return; }
+      }
+      const needsAutoCommit = Boolean(round.count && !round.reviewed && round.groups?.some(g => !g.kept && !g.manual && g.matches.some(m => !m.done && m.execution === 'auto' && m.value !== null && m.value !== m.old)));
+      if (ui.isMainOpen() && needsAutoCommit) { deferred = { ...snapshot, reveal: true }; readyToShow = null; return; }
+      const beforeWrite = () => {
+        if (snapshot.epoch !== epoch || !enabled()) throw new AutoCommitDeferredError();
+        if (ui.isMainOpen()) throw new AutoCommitDeferredError();
+        const curId = liveId(snapshot);
+        if (curId < 0 || round.reviewed) throw new AutoCommitDeferredError();
+        const curMsg = c.context().chat[curId];
+        if (ui.hasProtectedFloorEdits?.(curMsg)) throw new AutoCommitDeferredError();
+      };
       // An actual automatic edit saves the new body, log and detection together.
-      const changed = round.count && c.editable(round) ? await c.commit(round, { automatic: true, signal: activeDetection.signal }) : 0;
+      const changed = needsAutoCommit && c.editable(round)
+        ? await c.commit(round, { automatic: true, signal: activeDetection.signal, beforeWrite })
+        : 0;
       if (snapshot.epoch !== epoch || snapshot.key !== chatKey(c.context()) || !enabled() || !c.editable(round)) return;
       markHandled(snapshot);
       if (snapshot.reveal || round.count && !round.reviewed) await showOrRetain(round, snapshot);
       // Review-only results are visible and interactive before record persistence.
       if (!changed) await c.persistDraft();
     } catch (error) {
+      if (error?.name === 'AutoCommitDeferredError') {
+        if (snapshot.epoch === epoch && enabled() && liveId(snapshot) >= 0) {
+          if (ui.isMainOpen()) { deferred = { ...snapshot, reveal: true }; readyToShow = null; }
+          else markHandled(snapshot);
+        }
+        return;
+      }
       if (snapshot.epoch === epoch && !isDetectionCancelled(error)) { handled = null; ui.say(error.message, true); }
     } finally {
       activeDetection = null;
@@ -91,18 +126,22 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
   }
   async function afterPanelClose() {
     if (!enabled()) { pending = deferred = readyToShow = null; return; }
+    if (deferred) {
+      const snapshot = deferred;
+      deferred = null;
+      readyToShow = null;
+      if (liveId(snapshot) < 0 || sameSnapshot(snapshot, handled)) return;
+      const msg = c.context().chat[liveId(snapshot)];
+      if (ui.hasProtectedFloorEdits?.(msg)) { markHandled(snapshot); return; }
+      pending = { ...snapshot, reveal: true };
+      arm();
+      return;
+    }
     if (readyToShow) {
       const item = readyToShow;
       readyToShow = null;
       if (item.snapshot.epoch === epoch && item.snapshot.key === chatKey(c.context()) && c.editable(item.round)) await showOrRetain(item.round, item.snapshot);
-      return;
     }
-    if (!deferred) return;
-    const snapshot = deferred;
-    deferred = null;
-    if (liveId(snapshot) < 0 || sameSnapshot(snapshot, handled)) return;
-    pending = { ...snapshot, reveal: true };
-    arm();
   }
 
   ui.onMainClosed = () => afterPanelClose().catch(error => ui.say(error.message, true));

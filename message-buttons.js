@@ -25,7 +25,8 @@ export function attachMessageButtons(c, ui, root = document) {
     const messageId = messageIdFromElement(messageElement), message = c.context().chat[messageId];
     const existing = messageElement.querySelector(`.${BUTTON_CLASS}`);
     if (c.settings().historyDetection === false) { existing?.remove(); return; }
-    if (!isReply(message)) { existing?.remove(); return; }
+    const inspectable = c.isInspectableReply ? c.isInspectableReply(message) : isReply(message);
+    if (!inspectable) { existing?.remove(); return; }
     const edit = messageElement.querySelector('.mes_buttons .mes_edit');
     if (!edit) return;
     if (existing) { syncState(existing); return; }
@@ -46,9 +47,11 @@ export function attachMessageButtons(c, ui, root = document) {
   };
   const activate = action => {
     const messageId = messageIdFromElement(action), message = c.context().chat[messageId];
-    if (!isReply(message)) { action.remove(); ui.say('这条回复已不存在或不可检测。', true); return; }
+    const inspectable = c.isInspectableReply ? c.isInspectableReply(message) : isReply(message);
+    if (!inspectable) { action.remove(); ui.say('这条回复已不存在或不可检测。', true); return; }
     if (c.settings().enabled === false) { ui.say('插件已停用，请先在设置中启用。', true); return; }
-    ui.run(() => ui.open(messageId, { force: true }));
+    const undoEmpty = !isReply(message) && Boolean(c.hasUndoableRound?.(message));
+    ui.run(() => ui.open(messageId, { force: !undoEmpty }));
   };
   const attach = () => {
     const next = root.getElementById('chat');

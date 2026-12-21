@@ -15,8 +15,8 @@ export function loadReviewDrafts(storageKey = DRAFT_STORAGE_KEY) {
 
 export function saveReviewDrafts(drafts, storageKey = DRAFT_STORAGE_KEY, onError = () => {}) {
   try {
-    const items = [...drafts.values()].map(({ key, roundId, groupId, text, expanded, chatKey, messageUid, swipeId, expected, rulesKey, values }) => ({
-      key, roundId, groupId, text, expanded, chatKey, messageUid, swipeId, expected, rulesKey, values,
+    const items = [...drafts.values()].map(({ key, roundId, groupId, text, expanded, chatKey, messageUid, swipeId, versionKey, expected, rulesKey, values }) => ({
+      key, roundId, groupId, text, expanded, chatKey, messageUid, swipeId, versionKey, expected, rulesKey, values,
     }));
     sessionStorage.setItem(storageKey, JSON.stringify(items));
   } catch {
@@ -28,6 +28,7 @@ export function matchDraftForRound(drafts, round, groupId) {
   const key = `${round.id}:${groupId}`, saved = drafts.get(key);
   if (!saved || !round.groups?.[groupId]) return null;
   if (saved.chatKey !== round.chatKey || saved.messageUid !== round.messageUid || saved.swipeId !== round.swipeId || saved.expected !== round.expected || saved.rulesKey !== round.rulesKey) return null;
+  if (saved.versionKey && round.versionKey && saved.versionKey !== round.versionKey) return null;
   const matches = clone(round.groups[groupId].matches);
   for (const match of matches) if (Object.hasOwn(saved.values ?? {}, match.id)) match.value = saved.values[match.id];
   return { ...saved, matches };
@@ -39,6 +40,7 @@ export function storeEditDraft(drafts, round, edit, storageKey = DRAFT_STORAGE_K
     chatKey: round.chatKey,
     messageUid: round.messageUid,
     swipeId: round.swipeId,
+    versionKey: round.versionKey,
     expected: round.expected,
     rulesKey: round.rulesKey,
     values: Object.fromEntries(edit.matches.map(match => [match.id, match.value])),

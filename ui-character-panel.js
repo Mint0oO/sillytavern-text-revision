@@ -146,7 +146,6 @@ export function renderCharacterPanel(ui) {
       scanResult: ui.characterScan,
       detecting: ui.characterDetecting,
       collapsedSections: ui.collapsedCharacterSections,
-      legend: () => ui.legend(),
       renderRow: (g, editable) => ui.row(g, editable, { rowId: g.reviewId, editState: ui.characterEdit, isEditing: ui.characterEdit?.reviewId === g.reviewId && editable }),
     }));
     if (ui.characterScan && !ui.characterDetecting) {

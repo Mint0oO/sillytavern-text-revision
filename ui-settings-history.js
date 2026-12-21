@@ -1,5 +1,5 @@
 // Settings view, detection scope modal, history records view, and their event handlers.
-import { escapeHTML as esc, normalizeScope } from './engine.js';
+import { escapeHTML as esc, normalizeScope, hasUnappliedManualEdits, proposal, ready } from './engine.js';
 import { clone, chatKey } from './controller.js';
 import { renderSettingsView, executionDescription } from './settings-view.js';
 import { button, glyph, icon, renderChangeLog } from './ui-primitives.js';
@@ -43,18 +43,31 @@ export function saveScope(ui) {
 
 export function renderHistoryPanel(ui) {
   const history = ui.c.history();
+  const currentChatKey = chatKey(ui.c.context());
   const records = history.slice().reverse().map(r => {
     const expanded = ui.expandedRoundId === r.id;
     const floor = ui.c.locateRound(r);
     const label = `${floor >= 0 ? floor : r.messageId ?? '?'}# ${r.version ?? 1}`;
     const count = r.summary?.count ?? r.count, fields = r.summary?.fields ?? r.groups.length;
-    const detail = expanded ? `<div class="tr-record-detail"><p class="tr-meta">${new Date(r.time).toLocaleString()}${r.reviewed ? ' · 已完成审阅' : ''}${r.logOnly ? ' · 仅保留修改日志' : ''}${floor < 0 ? ' · 原消息已失效' : ''}</p>${r.logOnly ? '<p class="tr-meta">句段详情已按记录保留策略清理。</p>' : `<div class="tr-rows">${r.groups.map(g => ui.row(g, false)).join('') || `<p class="tr-empty">${esc(r.notice || '未发现匹配的问题。')}</p>`}</div>`}${r.log?.length ? renderChangeLog(r.log) : '<p class="tr-meta">无修改日志</p>'}</div>` : '';
-    return `<section class="tr-record"><button type="button" class="tr-record-summary" data-round="${esc(r.id)}" aria-expanded="${expanded}" aria-label="${expanded ? '收起' : '展开'}${label} 检测记录"><span class="tr-record-number">${label}</span><span class="tr-record-reply">${floor >= 0 ? '回复版本' : '已失效'}</span><span class="tr-record-count">${count}处/${fields}字段</span><span class="tr-record-progress">${r.log?.length ?? 0} 条修改</span><span class="tr-record-chevron">${glyph('chevron-down')}</span></button>${detail}</section>`;
+    const hasPendingEdits = !r.logOnly && hasUnappliedManualEdits(r.groups);
+    const pendingEditBox = hasPendingEdits
+      ? `<div class="tr-save-pending"><span>本轮存在未应用的手工修改${floor < 0 ? '（原楼层已失效）' : ''}。</span>${button('放弃未应用手改', `data-action="discard-round-edits" data-round-id="${esc(r.id)}"`)}<details><summary>复制未应用手改</summary>${r.groups.filter(g => ((g.manual && g.draft != null) || g.userEdited) && ready(g)).map(g => `<textarea readonly rows="2">${esc(proposal(g))}</textarea>`).join('')}</details></div>`
+      : '';
+    const detail = expanded ? `<div class="tr-record-detail"><p class="tr-meta">${new Date(r.time).toLocaleString()}${r.reviewed ? ' · 已完成审阅' : ''}${r.logOnly ? ' · 仅保留修改日志' : ''}${floor < 0 ? ' · 原消息已失效' : ''}</p>${pendingEditBox}${r.logOnly ? '<p class="tr-meta">句段详情已按记录保留策略清理。</p>' : `<div class="tr-rows">${r.groups.map(g => ui.row(g, false)).join('') || `<p class="tr-empty">${esc(r.notice || '未发现匹配的问题。')}</p>`}</div>`}${r.log?.length ? renderChangeLog(r.log) : '<p class="tr-meta">无修改日志</p>'}</div>` : '';
+    return `<section class="tr-record"><button type="button" class="tr-record-summary" data-round="${esc(r.id)}" aria-expanded="${expanded}" aria-label="${expanded ? '收起' : '展开'}${label} 检测记录"><span class="tr-record-number">${label}</span><span class="tr-record-reply">${hasPendingEdits ? '未应用手改' : (floor >= 0 ? '回复版本' : '已失效')}</span><span class="tr-record-count">${count}处/${fields}字段</span><span class="tr-record-progress">${r.log?.length ?? 0} 条修改</span><span class="tr-record-chevron">${glyph('chevron-down')}</span></button>${detail}</section>`;
   }).join('');
+  const orphanDrafts = [...(ui.drafts?.values() ?? [])].filter(d => {
+    if (d.chatKey !== currentChatKey) return false;
+    const round = history.find(item => item.id === d.roundId);
+    return !round || round.logOnly || !ui.draftFor?.(round, d.groupId);
+  });
+  const orphanBox = orphanDrafts.length
+    ? `<div class="tr-save-pending"><details open><summary>${orphanDrafts.length} 份失效或已删除楼层的旧草稿</summary>${orphanDrafts.map(d => `<div class="tr-stale-draft-item"><label>旧草稿<textarea readonly rows="2">${esc(d.text)}</textarea></label>${button('放弃此旧草稿', `data-action="discard-stale-draft" data-draft-key="${esc(d.key)}"`)}</div>`).join('')}</details></div>`
+    : '';
   const floors = new Set(history.map(r => r.messageUid)).size;
   const legacy = ui.c.context().chatMetadata?.text_revision?.legacyBackup;
-  const backup = legacy?.length ? `<div class="tr-history-backup"><p class="tr-meta">旧记录仍保留在聊天中。请先导出备份，再清理旧副本以完成瘦身。</p>${button('导出旧记录备份', 'data-action="export-history-backup"')}${ui.historyBackupExported === chatKey(ui.c.context()) ? button('清理已备份的旧副本', 'data-action="clear-history-backup"') : ''}</div>` : '';
-  ui.body(`<p class="tr-meta tr-history-meta">累计检测 ${ui.c.context().chatMetadata?.text_revision?.total ?? 0} 次 · 保留 ${floors} 层／${history.length} 个内容版本</p>${backup}${records || '<p class="tr-empty">还没有检测记录。</p>'}`);
+  const backup = legacy?.length ? `<div class="tr-history-backup"><p class="tr-meta">旧记录仍保留在聊天中。请先导出备份，再清理旧副本以完成瘦身。</p>${button('导出旧记录备份', 'data-action="export-history-backup"')}${ui.historyBackupExported === currentChatKey ? button('清理已备份的旧副本', 'data-action="clear-history-backup"') : ''}</div>` : '';
+  ui.body(`<p class="tr-meta tr-history-meta">累计检测 ${ui.c.context().chatMetadata?.text_revision?.total ?? 0} 次 · 保留 ${floors} 层／${history.length} 个内容版本</p>${orphanBox}${backup}${records || '<p class="tr-empty">还没有检测记录。</p>'}`);
 }
 
 export async function handleSettingsHistoryClick(ui, data) {
@@ -123,9 +136,20 @@ export function handleSettingsHistoryChange(ui, el) {
   if (el.id === 'tr-launcher-color') { ui.c.settings().launcherColor = el.value; ui.launcherTheme(); ui.c.saveSettings(); return true; }
   if (el.dataset.scopeToggle) { ui.scopeDraft[el.dataset.scopeToggle] = el.checked; return true; }
   if (el.id === 'tr-launcher-enabled') { ui.c.settings().showLauncher = el.checked; ui.badge(); ui.c.saveSettings(); ui.render(); return true; }
-  if (el.id === 'tr-plugin-enabled') { ui.c.settings().enabled = el.checked; ui.c.detectionSequence++; if (!el.checked) ui.autoDetection?.cancel(); ui.badge(); ui.onPluginAvailabilityChange(); ui.c.saveSettings(); ui.render(); return true; }
+  if (el.id === 'tr-plugin-enabled') {
+    if (!el.checked && ui.hasUnappliedBatchEdits?.() && !globalThis.confirm('当前批量审查还有未应用的手工修改，停用插件会清空这些修改，确定停用吗？')) {
+      el.checked = true;
+      return true;
+    }
+    ui.c.settings().enabled = el.checked;
+    ui.c.detectionSequence++;
+    if (!el.checked) { ui.autoDetection?.cancel(); ui.handlePluginDisabled?.(); }
+    ui.badge(); ui.onPluginAvailabilityChange(); ui.c.saveSettings(); ui.render();
+    return true;
+  }
   if (el.id === 'tr-palette') { ui.c.settings().palette = el.value; ui.theme(); ui.c.saveSettings(); return true; }
   if (el.id === 'tr-auto') { ui.c.settings().autoScan = el.checked; if (!el.checked) ui.autoDetection?.cancel(); ui.c.saveSettings(); return true; }
+  if (el.id === 'tr-collapse-blank-lines') { ui.c.settings().collapseBlankLines = el.checked; ui.c.saveSettings(); return true; }
   if (el.id === 'tr-character-revision') {
     ui.c.settings().characterRevisionEnabled = el.checked;
     if (!el.checked) ui.resetCharacterSession();

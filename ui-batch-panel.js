@@ -1,0 +1,530 @@
+// Batch past-floor review panel state, rendering, inline editing, and event handlers.
+import { inlineHTML, proposal, ready, hasUnappliedManualEdits } from './engine.js';
+import { clone, isDetectionCancelled } from './controller.js';
+import {
+  inspectBatchFloors, createInitialBatchSelection, reconcileBatchSelection, rememberSelectionRefs,
+  applyBatchPreset, applyBatchRange, toggleBatchSkipReviewed, toggleBatchFloor,
+  countEffectiveBodyRules, summarizeScope, batchEditable, scanBatchFloors,
+  allBatchGroups, locateBatchGroup, batchSectionSelectionState,
+} from './batch-scan.js';
+import { renderBatchSetup, renderBatchReview } from './batch-view.js';
+import { button } from './ui-primitives.js';
+import { renderPendingSaveBanner } from './ui-review-panel.js';
+
+export function createEmptyBatchSession() {
+  return {
+    phase: 'setup',
+    snapshot: null,
+    selection: null,
+    selectedRefs: null,
+    scan: null,
+    edit: null,
+    collapsedSections: new Set(),
+    undoBatch: null,
+    detection: null,
+    epoch: 0,
+    progress: null,
+  };
+}
+
+export function resetBatchSession(ui) {
+  const prev = ui.batchSession;
+  if (prev?.detection) prev.detection.abort();
+  ui.batchSession = createEmptyBatchSession();
+  if (prev) ui.batchSession.epoch = (prev.epoch ?? 0) + 1;
+  ui.batchSelectionMap = null;
+}
+
+export function hasUnappliedBatchEdits(ui) {
+  const session = ui.batchSession;
+  if (!session) return false;
+  if (session.edit) return true;
+  if (session.scan && hasUnappliedManualEdits(allBatchGroups(session.scan))) return true;
+  return false;
+}
+
+export function loadBatchSnapshot(ui) {
+  const session = ui.batchSession;
+  const prevSnapshot = session.snapshot;
+  const prevSelection = session.selection ? { ...session.selection, selectedRefs: rememberSelectionRefs(prevSnapshot, session.selection) } : null;
+  const snapshot = inspectBatchFloors(ui.c);
+  const sameChat = prevSnapshot && prevSnapshot.chatKey === snapshot.chatKey;
+  session.snapshot = snapshot;
+  session.selection = sameChat ? reconcileBatchSelection(snapshot, prevSelection) : createInitialBatchSelection(snapshot);
+  session.phase = 'setup';
+  ui.batchSelectionMap = null;
+}
+
+export function batchSelectionState(ui, scan = ui.batchSession?.scan) {
+  if (ui.batchSelectionMap?.scan !== scan) {
+    ui.batchSelectionMap = { scan, rows: new Map(allBatchGroups(scan).filter(ready).map(g => [g.reviewId, Boolean(g.selected)])) };
+  }
+  return ui.batchSelectionMap.rows;
+}
+
+export function syncBatchSectionCheckboxes(ui, scan = ui.batchSession?.scan) {
+  if (!scan) return;
+  const editable = batchEditable(ui.c, scan);
+  for (const section of scan.sections) {
+    const box = ui.dialog.querySelector(`[data-batch-section-all="${CSS.escape(section.id)}"]`);
+    if (!box) continue;
+    const st = batchSectionSelectionState(section);
+    box.checked = st.checked;
+    box.indeterminate = st.indeterminate;
+    box.disabled = !editable || st.disabled;
+  }
+}
+
+export function batchFooter(ui, scan = ui.batchSession?.scan) {
+  const foot = ui.dialog.querySelector('.tr-foot');
+  if (!foot) return;
+  if (!scan || ui.batchSession.phase !== 'review') { foot.innerHTML = ''; return; }
+  const editable = batchEditable(ui.c, scan);
+  const rows = batchSelectionState(ui, scan);
+  const selected = [...rows.values()].filter(Boolean).length;
+  const canUndo = Boolean(ui.batchSession.undoBatch && ui.batchSession.undoBatch.scanId === scan.id);
+  const undoBtn = canUndo ? button('撤销', 'data-action="batch-undo" title="仅在本次面板打开期间有效"') : '';
+  foot.innerHTML = `<label class="tr-check"><input type="checkbox" data-all ${rows.size && rows.size === selected ? 'checked' : ''} ${!editable || !rows.size ? 'disabled' : ''}>全选</label><div>${undoBtn}${button(`应用所选 ${selected}`, `class="tr-primary" data-action="batch-apply" ${!editable || !selected || ui.batchSession.edit || ui.c.busy ? 'disabled' : ''}`)}</div>`;
+}
+
+export function renderBatchPanel(ui, modeButtonHtml = '') {
+  const session = ui.batchSession;
+  ui.batchSelectionMap = null;
+  const pendingHtml = renderPendingSaveBanner(ui);
+  if (ui.c.settings().enabled === false) {
+    ui.body(`${pendingHtml}<div class="tr-empty">插件已停用。可以在“设置”中重新启用。</div>`);
+    return;
+  }
+  if (session.phase === 'detecting' || (session.phase === 'review' && session.scan)) {
+    const editable = session.scan ? batchEditable(ui.c, session.scan) : false;
+    const html = renderBatchReview({
+      scan: session.scan,
+      detecting: session.phase === 'detecting',
+      progress: session.progress,
+      editable,
+      collapsedSections: session.collapsedSections,
+      modeButtonHtml,
+      renderRow: (g, isEditable) => ui.row(g, isEditable, {
+        rowId: g.reviewId,
+        editState: session.edit,
+        isEditing: session.edit?.reviewId === g.reviewId && isEditable,
+      }),
+    });
+    ui.body(`${pendingHtml}${html}`);
+    if (session.phase === 'review' && session.scan) {
+      syncBatchSectionCheckboxes(ui, session.scan);
+      batchFooter(ui, session.scan);
+    }
+    return;
+  }
+  if (!session.snapshot) loadBatchSnapshot(ui);
+  const settings = ui.c.settings();
+  const html = renderBatchSetup({
+    snapshot: session.snapshot,
+    selection: session.selection,
+    ruleCount: countEffectiveBodyRules(settings),
+    scopeSummary: summarizeScope(settings),
+    modeButtonHtml,
+  });
+  ui.body(`${pendingHtml}${html}`);
+}
+
+export function refreshBatchRows(ui, ids) {
+  const scan = ui.batchSession?.scan;
+  if (!scan) return;
+  const editable = batchEditable(ui.c, scan);
+  const rows = batchSelectionState(ui, scan);
+  for (const id of new Set(ids)) {
+    if (id === undefined || id === null) continue;
+    const found = locateBatchGroup(scan, id);
+    if (!found) continue;
+    const { group } = found;
+    if (ready(group)) rows.set(group.reviewId, Boolean(group.selected));
+    else rows.delete(group.reviewId);
+    const row = ui.dialog.querySelector(`.tr-rows > [data-group="${CSS.escape(String(id))}"]`);
+    if (row) {
+      row.outerHTML = ui.row(group, editable, {
+        rowId: group.reviewId,
+        editState: ui.batchSession.edit,
+        isEditing: ui.batchSession.edit?.reviewId === group.reviewId && editable,
+      });
+    }
+  }
+  syncBatchSectionCheckboxes(ui, scan);
+  batchFooter(ui, scan);
+}
+
+export function updateBatchSelection(ui, changed = allBatchGroups(ui.batchSession?.scan)) {
+  const scan = ui.batchSession?.scan;
+  if (!scan) return;
+  const editable = batchEditable(ui.c, scan);
+  const rows = batchSelectionState(ui, scan);
+  for (const g of changed) {
+    const eligible = ready(g);
+    const selected = Boolean(g.selected && eligible);
+    if (eligible) rows.set(g.reviewId, selected);
+    else rows.delete(g.reviewId);
+    const control = ui.dialog.querySelector(`[data-toggle="${CSS.escape(String(g.reviewId))}"]`);
+    if (!control) continue;
+    control.setAttribute('aria-pressed', String(selected));
+    control.setAttribute('aria-label', `${selected ? '取消选择' : '选择'}第${g.reviewId + 1}字段：${proposal(g)}`);
+    control.closest('.tr-row')?.classList.toggle('tr-selected', selected);
+  }
+  syncBatchSectionCheckboxes(ui, scan);
+  const selected = [...rows.values()].filter(Boolean).length;
+  const all = ui.dialog.querySelector('[data-all]');
+  if (all) all.checked = Boolean(rows.size && rows.size === selected);
+  const apply = ui.dialog.querySelector('[data-action="batch-apply"]');
+  if (apply) {
+    apply.textContent = `应用所选 ${selected}`;
+    apply.disabled = !editable || !selected || Boolean(ui.batchSession.edit) || ui.c.busy;
+  }
+}
+
+export async function detectBatch(ui, { skipConfirm = false } = {}) {
+  const session = ui.batchSession;
+  ui.c.assertIdle();
+  if (session.edit) throw new Error('这句还有未完成的编辑，请先完成或取消编辑，再重新检测。');
+  if (!skipConfirm && session.scan && hasUnappliedManualEdits(allBatchGroups(session.scan))) {
+    if (!globalThis.confirm('当前批量结果中还有未应用的手工修改，重新检测会清空这些修改，确定继续吗？')) return null;
+  }
+  if (!session.snapshot) loadBatchSnapshot(ui);
+  session.detection?.abort();
+  const detection = new AbortController();
+  session.detection = detection;
+  const epoch = ++session.epoch;
+  session.phase = 'detecting';
+  session.progress = null;
+  ui.say('');
+  ui.render();
+  try {
+    const result = await scanBatchFloors(ui.c, session.snapshot, session.selection, {
+      signal: detection.signal,
+      onProgress: info => {
+        if (epoch !== session.epoch || session.phase !== 'detecting') return;
+        session.progress = info;
+        const el = ui.dialog.querySelector('[data-batch-progress]');
+        if (el) el.textContent = `正在检测 ${info.index} / ${info.total} 层（${info.floorId}#）……`;
+      },
+    });
+    if (!result || epoch !== session.epoch || !ui.dialog.open) return null;
+    session.scan = result;
+    session.edit = null;
+    session.undoBatch = null;
+    session.collapsedSections = new Set(result.sections.slice(1).map(s => s.id));
+    session.phase = 'review';
+    ui.batchSelectionMap = null;
+    ui.render();
+    return result;
+  } catch (error) {
+    if (epoch !== session.epoch) return null;
+    session.phase = session.scan ? 'review' : 'setup';
+    session.progress = null;
+    if (ui.dialog.open) ui.render();
+    if (!isDetectionCancelled(error)) throw error;
+    return null;
+  } finally {
+    if (session.detection === detection) session.detection = null;
+  }
+}
+
+export function finalizeBatchCommit(ui, result) {
+  const session = ui.batchSession;
+  const plan = result?.plan;
+  if (!plan || !session?.scan || plan.scanId !== session.scan.id) return;
+  const scan = session.scan;
+  if (plan.undo) {
+    for (const item of plan.items ?? []) {
+      const section = scan.sections.find(s => s.id === item.sectionId);
+      if (!section) continue;
+      section.round.expected = item.after;
+      section.round.groups = clone(item.previousGroups);
+      section.round.reviewed = Boolean(item.previousReviewed);
+      section.round.blankLinePatches = clone(item.previousBlankLinePatches ?? []);
+      section.groups = section.round.groups;
+      for (const g of section.groups) {
+        if (g.reviewId !== undefined) scan.groupMap.set(g.reviewId, { section, group: g });
+      }
+      section.count = section.round.count;
+    }
+    session.undoBatch = null;
+  } else {
+    const undoItems = [];
+    for (const item of plan.items ?? []) {
+      const section = scan.sections.find(s => s.id === item.sectionId);
+      if (!section) continue;
+      if (item.messageUid) {
+        section.target.messageUid = item.messageUid;
+        if (session.snapshot) {
+          const snapFloor = session.snapshot.floors.find(f => f.key === section.key);
+          if (snapFloor) snapFloor.messageUid = item.messageUid;
+        }
+      }
+      if (item.nextRound) {
+        const nextRound = item.nextRound;
+        nextRound.groups.forEach((g, idx) => { g.reviewId = section.groups[idx]?.reviewId ?? g.reviewId; });
+        section.round = nextRound;
+        section.groups = nextRound.groups;
+        for (const g of section.groups) {
+          if (g.reviewId !== undefined) scan.groupMap.set(g.reviewId, { section, group: g });
+        }
+      }
+      undoItems.push({
+        sectionId: item.sectionId,
+        target: clone(section.target),
+        messageUid: item.messageUid,
+        swipeId: item.swipeId,
+        versionKey: item.versionKey,
+        before: item.before,
+        after: item.after,
+        prevReviewState: clone(item.prevReviewState),
+        previousGroups: clone(item.previousGroups),
+        previousReviewed: item.previousReviewed,
+        previousBlankLinePatches: clone(item.previousBlankLinePatches ?? []),
+        floorLabel: item.floorLabel,
+        reversals: item.reversals,
+        summary: item.summary,
+      });
+    }
+    session.undoBatch = { scanId: scan.id, items: undoItems };
+  }
+  ui.batchSelectionMap = null;
+  // Invalidate single-floor round if it was modified by this batch.
+  const panelRound = ui.panelRound();
+  if (panelRound) {
+    const touched = new Set((plan.items ?? []).map(it => it.messageUid).filter(Boolean));
+    if (touched.has(panelRound.messageUid)) {
+      panelRound.undo = null;
+    }
+  }
+}
+
+export async function applyBatchChanges(ui, undo = false) {
+  const session = ui.batchSession;
+  if (session.edit) throw new Error('请先完成或取消当前编辑。');
+  if (!session.scan) throw new Error('请先进行批量检测。');
+
+  const targetMessages = undo
+    ? (session.undoBatch?.items ?? []).map(it => ui.c.context().chat.find(m => m?.extra?.text_revision?.id === it.messageUid)).filter(Boolean)
+    : session.scan.sections.filter(s => s.groups.some(g => g.selected && ready(g))).map(s => s.message);
+
+  // Guard against active single-floor drafts or unapplied manual edits on target floors.
+  for (const msg of targetMessages) {
+    if (ui.hasProtectedFloorEdits?.(msg)) {
+      const idx = ui.c.context().chat.indexOf(msg);
+      throw new Error(`${idx >= 0 ? `${idx}#` : '目标楼层'} 存在未完成的单层草稿或未应用手改，请先处理后再批量${undo ? '撤销' : '应用'}。`);
+    }
+  }
+
+  if (undo && session.undoBatch) {
+    const affectedSections = session.scan.sections.filter(s => session.undoBatch.items.some(it => it.sectionId === s.id));
+    if (affectedSections.some(s => hasUnappliedManualEdits(s.groups))) {
+      if (!globalThis.confirm('上次应用后部分楼层又有新的未应用手改，撤销会覆盖这些手改，确定继续吗？')) return;
+    }
+  }
+
+  ui.say(undo ? '正在撤销批量修改并保存……' : '正在批量应用并保存……');
+  const result = await ui.c.commitBatch(session.scan, { undo, undoBatch: session.undoBatch });
+  if (!result?.changed) { ui.say('没有需要应用的修改。'); return; }
+  finalizeBatchCommit(ui, result);
+  ui.render();
+  ui.say(undo ? `已撤销 ${result.changed} 层批量修改并确认保存。` : `已批量应用 ${result.changed} 层修改并确认保存。`);
+}
+
+function finishBatchEdit(ui, text = ui.batchSession.edit.text) {
+  const session = ui.batchSession;
+  const found = locateBatchGroup(session.scan, session.edit.reviewId);
+  if (!found) return;
+  const { group } = found;
+  group.matches = clone(session.edit.matches);
+  group.manual = false;
+  group.kept = false;
+  const proposed = proposal(group);
+  group.manual = text !== proposed;
+  group.draft = text;
+  group.userEdited = true;
+  group.selected = ready(group);
+  session.edit = null;
+  refreshBatchRows(ui, [group.reviewId]);
+}
+
+function refreshBatchEditor(ui) {
+  const session = ui.batchSession;
+  const found = locateBatchGroup(session.scan, session.edit.reviewId);
+  if (!found) return;
+  const { group } = found;
+  session.edit.text = proposal({ ...group, kept: false, matches: session.edit.matches, manual: false });
+  session.edit.expanded = true;
+  refreshBatchRows(ui, [group.reviewId]);
+}
+
+export async function handleBatchClick(ui, data, b, e) {
+  const session = ui.batchSession;
+  if (data.batchPreset !== undefined && session.snapshot && session.selection) {
+    applyBatchPreset(session.snapshot, session.selection, data.batchPreset);
+    ui.render();
+    return true;
+  }
+  if (data.action === 'batch-apply-range' && session.snapshot && session.selection) {
+    const matched = applyBatchRange(session.snapshot, session.selection, session.selection.rangeFrom, session.selection.rangeTo);
+    ui.render();
+    ui.say(matched ? `已选中区间内 ${matched} 条 AI 回复。` : '所选区间内没有符合条件的 AI 回复。');
+    return true;
+  }
+  if (data.action === 'batch-scan') {
+    await detectBatch(ui);
+    return true;
+  }
+  if (data.action === 'batch-cancel-scan') {
+    session.epoch++;
+    session.detection?.abort();
+    session.detection = null;
+    session.progress = null;
+    session.phase = 'setup';
+    ui.render();
+    ui.say('已取消批量检测。');
+    return true;
+  }
+  if (data.action === 'batch-back-setup') {
+    if (session.edit) throw new Error('这句还有未完成的编辑，请先完成或取消编辑。');
+    loadBatchSnapshot(ui);
+    ui.render();
+    return true;
+  }
+  if (data.action === 'batch-apply') {
+    await applyBatchChanges(ui, false);
+    return true;
+  }
+  if (data.action === 'batch-undo') {
+    await applyBatchChanges(ui, true);
+    return true;
+  }
+  if (data.batchSectionCollapse !== undefined) {
+    const id = data.batchSectionCollapse;
+    if (session.edit?.sectionId === id && !session.collapsedSections.has(id)) {
+      throw new Error('该楼层还有未完成的编辑，请先完成或取消编辑。');
+    }
+    if (session.collapsedSections.has(id)) session.collapsedSections.delete(id);
+    else session.collapsedSections.add(id);
+    ui.render();
+    ui.dialog.querySelector(`[data-batch-section-collapse="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+    return true;
+  }
+
+  if (session.phase !== 'review' || !session.scan) return false;
+  if (data.toggle !== undefined) {
+    const found = locateBatchGroup(session.scan, data.toggle);
+    if (!found) return true;
+    if (!batchEditable(ui.c, session.scan)) throw new Error('规则或检测范围已变化，请重新检测。');
+    if (ready(found.group)) found.group.selected = !found.group.selected;
+    updateBatchSelection(ui, [found.group]);
+    if (e.detail === 0) b.focus({ preventScroll: true });
+    return true;
+  }
+  if (data.quick !== undefined) {
+    const id = Number(data.quickGroup), found = locateBatchGroup(session.scan, id);
+    if (!found) return true;
+    if (!batchEditable(ui.c, session.scan)) throw new Error('规则或检测范围已变化，请重新检测。');
+    if (session.edit && session.edit.reviewId !== id) throw new Error('请先完成或取消当前编辑。');
+    const g = found.group;
+    if (data.quick === 'restore') {
+      g.kept = true; g.manual = false; g.draft = null; g.userEdited = false; g.selected = false;
+      g.matches.forEach(m => { m.done = true; });
+    } else if (data.quick === 'delete') {
+      g.kept = false; g.manual = true; g.draft = ''; g.userEdited = true; g.selected = true;
+    }
+    session.edit = null;
+    refreshBatchRows(ui, [id]);
+    return true;
+  }
+  if (data.edit !== undefined) {
+    const id = Number(data.edit), found = locateBatchGroup(session.scan, id);
+    if (!found) return true;
+    if (!batchEditable(ui.c, session.scan)) throw new Error('规则或检测范围已变化，请重新检测。');
+    const previousId = session.edit?.reviewId;
+    session.edit = { reviewId: id, sectionId: found.section.id, text: proposal(found.group), matches: clone(found.group.matches), expanded: false };
+    refreshBatchRows(ui, [previousId, id]);
+    ui.dialog.querySelector('#tr-edit')?.focus();
+    return true;
+  }
+  if (data.random !== undefined || data.deleteMatch !== undefined) {
+    const m = session.edit.matches.find(item => item.id === Number(data.random ?? data.deleteMatch));
+    if (data.deleteMatch !== undefined) m.value = m.value === '' ? null : '';
+    else { const values = m.options.filter(v => v !== m.value); m.value = values[Math.floor(Math.random() * values.length)]; }
+    refreshBatchEditor(ui);
+    return true;
+  }
+  if (data.keep !== undefined) {
+    const found = locateBatchGroup(session.scan, data.keep);
+    if (!found) return true;
+    const g = found.group;
+    g.kept = true; g.userEdited = false; g.selected = false; g.matches.forEach(m => { m.done = true; });
+    session.edit = null;
+    refreshBatchRows(ui, [g.reviewId]);
+    return true;
+  }
+  if (data.action === 'cancel-edit' && session.edit) {
+    const id = session.edit.reviewId;
+    session.edit = null;
+    refreshBatchRows(ui, [id]);
+    return true;
+  }
+  if (data.action === 'delete-sentence' && session.edit) { finishBatchEdit(ui, ''); return true; }
+  if (data.action === 'finish-edit' && session.edit) { finishBatchEdit(ui); return true; }
+  return false;
+}
+
+export function handleBatchInput(ui, el) {
+  const session = ui.batchSession;
+  if (el.dataset?.batchRangeInput && session.selection) {
+    if (el.dataset.batchRangeInput === 'from') session.selection.rangeFrom = el.value;
+    else session.selection.rangeTo = el.value;
+    return true;
+  }
+  if (el.id === 'tr-edit' && session.phase === 'review' && session.edit) {
+    session.edit.text = el.value;
+    const found = locateBatchGroup(session.scan, session.edit.reviewId);
+    const preview = found && ui.dialog.querySelector(`[data-edit-preview="${found.group.reviewId}"] .tr-sentence`);
+    if (preview) preview.innerHTML = inlineHTML({ ...found.group, kept: false, manual: true, draft: session.edit.text });
+    return true;
+  }
+  return false;
+}
+
+export function handleBatchChange(ui, el) {
+  const session = ui.batchSession;
+  if (el.dataset?.batchFloor !== undefined && session.selection) {
+    toggleBatchFloor(session.selection, el.dataset.batchFloor, el.checked);
+    ui.render();
+    ui.dialog.querySelector(`[data-batch-floor="${CSS.escape(el.dataset.batchFloor)}"]`)?.focus({ preventScroll: true });
+    return true;
+  }
+  if (el.hasAttribute('data-batch-skip-reviewed') && session.snapshot && session.selection) {
+    toggleBatchSkipReviewed(session.snapshot, session.selection, el.checked);
+    ui.render();
+    ui.dialog.querySelector('[data-batch-skip-reviewed]')?.focus({ preventScroll: true });
+    return true;
+  }
+  if (el.dataset?.batchSectionAll !== undefined && session.scan) {
+    const section = session.scan.sections.find(s => s.id === el.dataset.batchSectionAll);
+    if (section) {
+      section.groups.filter(ready).forEach(g => { g.selected = el.checked; });
+      updateBatchSelection(ui, section.groups);
+    }
+    return true;
+  }
+  if (session.phase === 'review' && session.scan) {
+    if (el.hasAttribute('data-all')) {
+      allBatchGroups(session.scan).filter(ready).forEach(g => { g.selected = el.checked; });
+      updateBatchSelection(ui);
+      return true;
+    }
+    if (el.dataset?.option !== undefined && session.edit) {
+      const m = session.edit.matches.find(item => item.id === Number(el.dataset.option));
+      m.value = m.options[Number(el.value)];
+      refreshBatchEditor(ui);
+      return true;
+    }
+  }
+  return false;
+}

@@ -60,9 +60,9 @@ test('busy saves defer a scan; disabled auto-scan and clean output do not open t
   const f = fixture(); f.c.busy = true; f.emit('CHARACTER_MESSAGE_RENDERED', 0); await f.flush();
   assert.equal(f.c.history().length, 0); f.c.busy = false; await f.flush(); assert.equal(f.opens(), 1);
   await f.closePanel();
-  f.c.settings().autoScan = false; f.ctx.chat[0].mes = '极其安静'; f.emit('CHARACTER_MESSAGE_RENDERED', 0); await f.flush();
+  f.c.settings().autoScan = false; f.ctx.chat[0].mes = '极其安静'; f.ctx.chat[0].swipes[0] = '极其安静'; f.emit('CHARACTER_MESSAGE_RENDERED', 0); await f.flush();
   assert.equal(f.c.history().length, 1);
-  f.c.settings().autoScan = true; f.ctx.chat[0].mes = '他睡着了。'; f.emit('CHARACTER_MESSAGE_RENDERED', 0); await f.flush();
+  f.c.settings().autoScan = true; f.ctx.chat[0].mes = '他睡着了。'; f.ctx.chat[0].swipes[0] = '他睡着了。'; f.emit('CHARACTER_MESSAGE_RENDERED', 0); await f.flush();
   assert.equal(f.c.current().count, 0); assert.equal(f.opens(), 1);
 });
 
@@ -88,6 +88,7 @@ test('fully automatic rules save quietly once, and a higher-priority review over
   assert.equal(saves, 1, 'automatic detection plus body changes must use one save');
   f.emit('GENERATION_ENDED'); await f.flush(); assert.equal(f.c.history().length, 1);
   f.ctx.chat[0].mes = '他极其紧张。';
+  f.ctx.chat[0].swipes[0] = '他极其紧张。';
   f.c.settings().rules.push({ id: 'conflict', kind: 'regex', find: '极其', action: 'review', values: [], priority: 10 });
   f.emit('CHARACTER_MESSAGE_RENDERED', 0); await f.flush();
   assert.equal(f.ctx.chat[0].mes, '他极其紧张。'); assert.equal(f.opens(), 1); assert.deepEqual(f.errors, []);
@@ -234,4 +235,42 @@ test('a manual panel opened during post-close detection is not overwritten, and 
   assert.equal(f.opens(), 1);
   assert.equal(f.openedRounds[0].messageId, 1);
   assert.equal(f.c.history().length, 1, 'showing a retained result must not run or apply it again');
+});
+
+test('auto-detection skips reviewed logOnly floors and protects recoverable drafts from automatic rewrite', async () => {
+  const f = fixture();
+  let saves = 0;
+  f.ctx.saveChat = async () => { saves++; };
+  f.ctx.updateMessageBlock = () => {};
+  f.ctx.eventSource.emit = async () => {};
+  f.c.settings().rules = [{ id: 'auto', kind: 'regex', find: '/极其/g', action: 'delete', remove: true, execution: 'auto' }];
+  // Seed a reviewed logOnly record matching the current message and rules.
+  const first = await f.c.detect(0, { persist: false });
+  await f.c.finishReview(first);
+  const stored = f.ctx.chatMetadata.text_revision.rounds[0];
+  stored.logOnly = true;
+  stored.groups = [];
+  f.c.runtimeRounds.clear();
+  saves = 0;
+  f.emit('CHARACTER_MESSAGE_RENDERED', 0);
+  await f.flush();
+  assert.equal(f.ctx.chat[0].mes, '他极其疲惫。');
+  assert.equal(saves, 0);
+
+  // Protected draft blocks automatic rewrite completely.
+  const f2 = fixture();
+  f2.c.settings().rules = [{ id: 'auto', kind: 'regex', find: '/极其/g', action: 'delete', remove: true, execution: 'auto' }];
+  let protectedFlag = true;
+  const orig = f2.ctx.saveChat;
+  let saveCalls2 = 0;
+  f2.ctx.saveChat = async () => { saveCalls2++; return orig(); };
+  const eventMap = new Map();
+  f2.ctx.eventSource = { on: (t, fn) => eventMap.set(t, fn), async emit() {} };
+  const ui2 = { onMainClosed: () => {}, isMainOpen: () => false, hasProtectedFloorEdits: () => protectedFlag, async openDetected() { return true; }, say() {}, resetChat() {} };
+  let timer2;
+  attachAutoDetection(f2.c, ui2, { setTimeout(fn) { timer2 = fn; return 1; }, clearTimeout() { timer2 = null; } });
+  eventMap.get('CHARACTER_MESSAGE_RENDERED')(0);
+  await timer2?.();
+  assert.equal(f2.ctx.chat[0].mes, '他极其疲惫。');
+  assert.equal(saveCalls2, 0);
 });

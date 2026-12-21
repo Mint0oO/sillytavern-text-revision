@@ -135,13 +135,12 @@ export function renderCharacterSetup({ snapshot, selection, loading = false, err
   </div>`;
 }
 
-export function renderCharacterReview({ scanResult, detecting = false, collapsedSections = new Set(), legend, renderRow }) {
+export function renderCharacterReview({ scanResult, detecting = false, collapsedSections = new Set(), renderRow }) {
   if (detecting) return '<div class="tr-empty">正在检测所选角色内容……</div>';
   if (!scanResult) return '';
   const totalFields = scanResult.sections.reduce((sum, s) => sum + s.groups.length, 0);
   const bar = `<div class="tr-review-bar">
     <span title="字段按可独立修订的句段计数">${scanResult.count}处问题/${totalFields}字段　${esc(scanResult.characterName)}</span>
-    ${legend()}
     ${button('重新检测', 'data-action="char-scan"')}
   </div>`;
 

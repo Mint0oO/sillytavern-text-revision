@@ -88,6 +88,9 @@ function runOnWorker(payload, timeout) {
 }
 
 export function regexMatches(text, rules, scope, { timeout = 3000 } = {}) {
+  if (typeof globalThis.__TR_REGEX_RUNNER__ === 'function') {
+    return Promise.resolve().then(() => globalThis.__TR_REGEX_RUNNER__({ text, rules, scope, timeout }));
+  }
   const next = workerQueue.then(() => runOnWorker({ text, rules, scope }, timeout));
   workerQueue = next.catch(() => {});
   return next;

@@ -191,6 +191,7 @@ export function proposal(group) {
   return text;
 }
 export const ready = g => !g.kept && proposal(g) !== (g.applied ?? g.original);
+export const hasUnappliedManualEdits = (groups = []) => (groups ?? []).some(g => ((g.manual && g.draft != null) || g.userEdited) && ready(g));
 export const processed = round => round.groups.reduce((n, g) => n + g.matches.filter(m => m.done).length, 0);
 
 const overlaps = (a, b) => a.start < b.end && b.start < a.end;
@@ -297,16 +298,116 @@ export function scan(text, rules, { random = Math.random, id = newId(), time = D
   return { id, time, engineVersion: ENGINE_VERSION, base: text, expected: text, groups, count, undo: null, scope: selection.scope, notice: selection.notice, segmented: selection.segmented };
 }
 
-export function rebuild(round) {
+function mapSplicedOffset(origOffset, appliedGroups) {
+  let delta = 0;
+  for (const g of appliedGroups) {
+    if (g.end <= origOffset) delta += g.applied.length - (g.end - g.start);
+    else if (g.start < origOffset) return g.start + delta;
+    else break;
+  }
+  return origOffset + delta;
+}
+
+function computeBlankLinePatches(splicedText, round, appliedGroups) {
+  const emptied = appliedGroups.filter(g => g.applied.trim() === '' && g.original.trim() !== '');
+  if (!emptied.length) return [];
+  let ranges;
+  try {
+    ranges = textRanges(round.base, round.scope).ranges;
+  } catch {
+    return [];
+  }
+  const byRange = new Map();
+  for (const [origStart, origEnd] of ranges) {
+    const rStart = mapSplicedOffset(origStart, appliedGroups);
+    const rEnd = mapSplicedOffset(origEnd, appliedGroups);
+    if (rEnd <= rStart) continue;
+    for (const g of emptied) {
+      if (g.start < origStart || g.end > origEnd) continue;
+      const pos = mapSplicedOffset(g.start, appliedGroups);
+      let lineStart = pos;
+      while (lineStart > rStart && splicedText[lineStart - 1] !== '\n' && splicedText[lineStart - 1] !== '\r') lineStart--;
+      let lineEnd = pos;
+      while (lineEnd < rEnd && splicedText[lineEnd] !== '\n' && splicedText[lineEnd] !== '\r') lineEnd++;
+      if (!/^[ \t]*$/.test(splicedText.slice(lineStart, lineEnd))) continue;
+
+      let gapStart = lineStart;
+      while (gapStart > rStart && /[ \t\r\n]/.test(splicedText[gapStart - 1])) gapStart--;
+      let gapEnd = lineEnd;
+      while (gapEnd < rEnd && /[ \t\r\n]/.test(splicedText[gapEnd])) gapEnd++;
+      // Preserve leading horizontal indentation of the next non-blank line.
+      if (gapEnd < rEnd) {
+        let lineIndentStart = gapEnd;
+        while (lineIndentStart > gapStart && (splicedText[lineIndentStart - 1] === ' ' || splicedText[lineIndentStart - 1] === '\t')) lineIndentStart--;
+        gapEnd = lineIndentStart;
+      }
+
+      const key = `${rStart}:${rEnd}`;
+      let list = byRange.get(key);
+      if (!list) { list = { rStart, rEnd, gaps: [] }; byRange.set(key, list); }
+      list.gaps.push({ gapStart, gapEnd, firstGroupPos: pos, lastGroupPos: pos });
+    }
+  }
+
+  const patches = [];
+  for (const { rStart, rEnd, gaps } of byRange.values()) {
+    gaps.sort((a, b) => a.gapStart - b.gapStart || a.gapEnd - b.gapEnd);
+    const merged = [];
+    for (const gap of gaps) {
+      const prev = merged.at(-1);
+      if (prev && gap.gapStart <= prev.gapEnd) {
+        prev.gapEnd = Math.max(prev.gapEnd, gap.gapEnd);
+        prev.firstGroupPos = Math.min(prev.firstGroupPos, gap.firstGroupPos);
+        prev.lastGroupPos = Math.max(prev.lastGroupPos, gap.lastGroupPos);
+      } else merged.push({ ...gap });
+    }
+    for (const { gapStart, gapEnd, firstGroupPos, lastGroupPos } of merged) {
+      const segment = splicedText.slice(gapStart, gapEnd);
+      const eol = segment.includes('\r\n') ? '\r\n' : '\n';
+      const nlBefore = (splicedText.slice(gapStart, firstGroupPos).match(/\r?\n/g) || []).length;
+      const nlAfter = (splicedText.slice(lastGroupPos, gapEnd).match(/\r?\n/g) || []).length;
+      const hasBefore = gapStart > rStart;
+      const hasAfter = gapEnd < rEnd;
+      let inserted;
+      if (hasBefore && hasAfter) inserted = Math.max(nlBefore, nlAfter) >= 2 ? eol + eol : eol;
+      else if (!hasBefore && hasAfter) inserted = nlBefore >= 1 ? eol : '';
+      else if (hasBefore && !hasAfter) inserted = nlAfter >= 1 ? eol : '';
+      else inserted = '';
+      if (inserted !== segment) patches.push({ start: gapStart, removed: segment, inserted });
+    }
+  }
+  return patches.sort((a, b) => a.start - b.start);
+}
+
+export function rebuild(round, { collapseBlankLines } = {}) {
   let text = round.base;
-  for (const group of [...round.groups].reverse()) if (group.applied !== null) text = text.slice(0, group.start) + group.applied + text.slice(group.end);
+  const groups = [...(round.groups ?? [])];
+  for (const group of [...groups].reverse()) if (group.applied !== null) text = text.slice(0, group.start) + group.applied + text.slice(group.end);
+  const shouldCollapse = collapseBlankLines !== undefined ? Boolean(collapseBlankLines) : Boolean(round.collapseBlankLines);
+  if (!shouldCollapse) {
+    if (collapseBlankLines === false) round.blankLinePatches = [];
+    else if (Array.isArray(round.blankLinePatches) && round.blankLinePatches.length) {
+      for (const patch of [...round.blankLinePatches].sort((a, b) => b.start - a.start)) {
+        if (text.slice(patch.start, patch.start + patch.removed.length) === patch.removed) {
+          text = text.slice(0, patch.start) + patch.inserted + text.slice(patch.start + patch.removed.length);
+        }
+      }
+    }
+    return text;
+  }
+  const appliedGroups = groups.filter(g => g.applied !== null).sort((a, b) => a.start - b.start);
+  const patches = computeBlankLinePatches(text, round, appliedGroups);
+  round.blankLinePatches = patches;
+  for (const patch of [...patches].sort((a, b) => b.start - a.start)) {
+    text = text.slice(0, patch.start) + patch.inserted + text.slice(patch.start + patch.removed.length);
+  }
   return text;
 }
-export function applySelected(round, { automatic = false } = {}) {
+export function applySelected(round, { automatic = false, collapseBlankLines = false } = {}) {
   const eligible = g => !g.kept && !g.manual && g.matches.some(m => !m.done && m.execution === 'auto' && replacement(m) !== null && replacement(m) !== m.old);
   const groups = round.groups.filter(g => automatic ? eligible(g) : g.selected && ready(g));
   if (!groups.length) return 0;
-  round.undo = { text: round.expected, groups: structuredClone(round.groups), reviewed: round.reviewed };
+  round.undo = { text: round.expected, groups: structuredClone(round.groups), reviewed: round.reviewed, blankLinePatches: structuredClone(round.blankLinePatches ?? []) };
   round.log ??= [];
   const operationId = newId(), time = Date.now();
   for (const group of groups) {
@@ -321,8 +422,9 @@ export function applySelected(round, { automatic = false } = {}) {
     group.selected = false;
     for (const m of group.matches) if (group.manual || changes.includes(m)) { m.done = true; m.appliedValue = replacement(m); }
     if (automatic) group.selected = ready(group);
+    if (!automatic || !ready(group)) group.userEdited = false;
   }
-  round.expected = rebuild(round);
+  round.expected = rebuild(round, { collapseBlankLines });
   return groups.length;
 }
 

@@ -92,3 +92,44 @@ test('canceling one floor scan does not cancel another floor', async () => {
   assert.equal(round.messageId,1);
   assert.equal(f.c.history().length,1);
 });
+
+test('queued persistDraft re-checks pendingSave inside write queue and does not write stale metadata', async () => {
+  const f = fixture();
+  const r = await f.c.detect(0, { persist: false });
+  let releaseSave, saveStarted = false, saveCount = 0;
+  f.ctx.saveChat = async () => {
+    saveCount++;
+    if (saveCount === 1) {
+      saveStarted = true;
+      await new Promise(resolve => { releaseSave = resolve; });
+      throw new Error('network failed');
+    }
+  };
+  const commitPromise = f.c.commit(r);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(saveStarted, true);
+  const draftPromise = f.c.persistDraft();
+  releaseSave();
+  await assert.rejects(commitPromise, /未能确认保存/);
+  await assert.rejects(draftPromise, /尚未确认/);
+  assert.equal(saveCount, 1);
+});
+
+test('mid-event swipe tampering aborts save and conditionally rolls back only plugin-controlled fields', async () => {
+  const f = fixture();
+  const r = await f.c.detect(0, { persist: false });
+  const before = f.ctx.chat[0].mes;
+  f.ctx.chat[0].swipes = [before];
+  let saveCalls = 0;
+  f.ctx.saveChat = async () => { saveCalls++; };
+  f.ctx.eventSource.emit = async () => {
+    f.ctx.chat[0].swipes[0] = '第三方修改的swipe';
+    f.ctx.chat[0].extra.other_ext = 'keep-me';
+  };
+  await assert.rejects(f.c.commit(r), /正文或回复版本已变化|正文发生变化/);
+  assert.equal(saveCalls, 0);
+  assert.equal(f.ctx.chat[0].mes, before);
+  assert.equal(f.ctx.chat[0].swipes[0], '第三方修改的swipe');
+  assert.equal(f.ctx.chat[0].extra.other_ext, 'keep-me');
+  assert.equal(f.c.pendingSave?.status, 'diverged', 'incomplete rollback must keep conflict lock');
+});
