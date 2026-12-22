@@ -360,6 +360,143 @@ test('review bar omits legend, exposes borderless floor/mode triggers when enabl
   assert.match(settingsHtml, /删段后合并多余空行/);
 });
 
+test('no-chat review panel preserves full top bar with 0# and ui.open skips detect without error', async () => {
+  let html = '';
+  let detectCalls = 0;
+  let lastStatus = '';
+  let lastError = false;
+  const ui = Object.assign(Object.create(RevisionUI.prototype), {
+    screen: 'review',
+    reviewMode: 'single',
+    capabilities: { floorSwitcher: true, batchReview: true },
+    detecting: false,
+    openMenu: null,
+    panelTarget: null,
+    panelRoundId: null,
+    reviewSelection: null,
+    dialog: {
+      open: false,
+      showModal() { this.open = true; },
+      querySelector: () => null,
+    },
+    c: {
+      settings: () => ({ enabled: true }),
+      context: () => ({ chatId: null, getCurrentChatId: () => null, chat: [] }),
+      history: () => [],
+      latestReply: () => { throw new Error('must not query latestReply without active chat'); },
+      pendingSave: null,
+    },
+    viewport() {},
+    render() { this.review(); },
+    body(value) { html = value; },
+    say(msg, err = false) { lastStatus = msg; lastError = err; },
+    detectPanelTarget: async () => { detectCalls++; },
+  });
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    activeElement: null,
+    documentElement: { style: { overflow: '' } },
+    body: { style: { overflow: '' } },
+  };
+  try {
+    await ui.open();
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+  assert.equal(detectCalls, 0);
+  assert.equal(lastError, false);
+  assert.equal(lastStatus, '');
+  assert.match(html, /0处问题\/0字段/);
+  assert.match(html, /data-action="toggle-floor-menu"[^>]*disabled[^>]*>0#</);
+  assert.match(html, /data-action="toggle-mode-menu"[^>]*disabled[^>]*>当前楼层</);
+  assert.match(html, /data-action="scan-latest"[^>]*disabled[^>]*>重新检测</);
+  assert.match(html, /请先打开一个聊天后再开始检测/);
+});
+
+test('floating asymmetric floor wheel uses 45/75 spacers, click shield, and Q1=A confirm/cancel semantics', async () => {
+  const wheelListeners = new Map();
+  const fakeWheel = {
+    scrollTop: 0,
+    querySelectorAll() { return []; },
+    addEventListener(name, fn) { wheelListeners.set(name, fn); },
+  };
+  const layer = {
+    innerHTML: '',
+    querySelector(sel) {
+      if (sel === '.tr-floor-wheel') return fakeWheel;
+      return null;
+    },
+  };
+  const shell = { getBoundingClientRect: () => ({ top: 0, left: 0, width: 360, height: 600, bottom: 600, right: 360 }) };
+  const trigger = {
+    expanded: 'false',
+    getBoundingClientRect: () => ({ top: 52, bottom: 84, left: 100, right: 140 }),
+    setAttribute(k, v) { if (k === 'aria-expanded') this.expanded = v; },
+    focus() {},
+  };
+  const switched = [];
+  const ui = Object.assign(Object.create(RevisionUI.prototype), {
+    capabilities: { floorSwitcher: true, batchReview: true },
+    reviewMode: 'single',
+    openMenu: null,
+    c: {
+      context: () => ({ chat: [{ is_user: false, mes: 'a' }, { is_user: true, mes: 'u' }, { is_user: false, mes: 'b' }, { is_user: false, mes: 'c' }] }),
+      locateRound: () => 2,
+    },
+    panelRound: () => ({ id: 'r2' }),
+    targetFloor: () => 2,
+    dialog: {
+      querySelector(sel) {
+        if (sel === '.tr-popover-layer') return layer;
+        if (sel === '.tr-shell') return shell;
+        if (sel === '.tr-floor-wheel') return fakeWheel;
+        return null;
+      },
+      querySelectorAll() { return []; },
+    },
+    switchReviewFloor: async floorId => { switched.push(floorId); },
+  });
+
+  ui.openPopoverMenu('floor', trigger);
+  assert.match(layer.innerHTML, /data-popover-shield/);
+  assert.match(layer.innerHTML, /--tr-wheel-h:150px;--tr-wheel-top-pad:45px;--tr-wheel-bot-pad:75px/);
+  assert.match(layer.innerHTML, /data-wheel-floor="0"/);
+  assert.doesNotMatch(layer.innerHTML, /data-wheel-floor="1"/);
+  assert.match(layer.innerHTML, /data-wheel-floor="2"[^>]*aria-selected="true"/);
+  assert.match(layer.innerHTML, /data-wheel-floor="3"/);
+  assert.equal(fakeWheel.scrollTop, 30, 'index 1 (floor 2#) must center at scrollTop = 30');
+  assert.equal(trigger.expanded, 'true');
+
+  // Escape cancels without switching.
+  ui.closePopoverMenu(true);
+  assert.equal(switched.length, 0);
+  assert.equal(layer.innerHTML, '');
+
+  // Reopen, scroll to index 2 (floor 3#), confirm via shield click.
+  ui.openPopoverMenu('floor', trigger);
+  fakeWheel.scrollTop = 60;
+  wheelListeners.get('scroll')();
+  assert.equal(ui.openMenu.pendingFloorId, 3);
+  await ui.click({
+    target: { closest: sel => sel === '[data-popover-shield]' ? {} : null },
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.deepEqual(switched, [3]);
+  assert.equal(ui.openMenu, null);
+
+  // Reopen, tap neighbor directly (floor 0#).
+  ui.openPopoverMenu('floor', trigger);
+  await ui.click({
+    target: { closest: sel => sel === 'button' ? { dataset: { action: 'wheel-floor', wheelFloor: '0' }, disabled: false, type: 'button' } : null },
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.deepEqual(switched, [3, 0]);
+});
+
 test('saveReviewDrafts persists versionKey and matchDraftForRound rejects mismatched versions', () => {
   const store = new Map();
   const prev = globalThis.sessionStorage;

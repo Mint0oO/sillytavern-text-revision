@@ -87,11 +87,34 @@ export function normalizeScope({ extractTags = [], excludeTags = DEFAULT_EXCLUDE
 }
 export const scopeKey = scope => JSON.stringify(normalizeScope(scope));
 
-function protectedRanges(text) {
+export function findProtectedRanges(text, { includeMarkdownLinks = false, includeHtmlAttrs = false } = {}) {
   const spans = [];
-  const patterns = [/```[^]*?(?:```|$)/g, /~~~[^]*?(?:~~~|$)/g, /`[^`\n]*`/g, /<!--[^]*?(?:-->|$)/g, /<!\[CDATA\[[^]*?(?:\]\]>|$)/g, /<\?[^]*?(?:\?>|$)/g, /<![^>]*>/g, /\]\([^\n)]*\)/g, /https?:\/\/[^\s<>]+/g];
+  const patterns = [
+    /```[^]*?(?:```|$)/g,
+    /~~~[^]*?(?:~~~|$)/g,
+    /`[^`\n]*`/g,
+    /<!--[^]*?(?:-->|$)/g,
+    /<!\[CDATA\[[^]*?(?:\]\]>|$)/g,
+    /<\?[^]*?(?:\?>|$)/g,
+    /<![^>]*>/g,
+    includeMarkdownLinks ? /!?\[(?:[^\[\]\n]|\[[^\]]*\])*\]\([^\n)]*\)/g : /\]\([^\n)]*\)/g,
+    /https?:\/\/[^\s<>]+/g,
+  ];
   for (const regex of patterns) for (const m of text.matchAll(regex)) spans.push([m.index, m.index + m[0].length]);
+  if (includeHtmlAttrs) {
+    const tagRe = /<[\p{L}_][\p{L}\p{N}_.:-]*(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gu;
+    for (const m of text.matchAll(tagRe)) {
+      const base = m.index;
+      for (const q of m[0].matchAll(/"[^"]*"|'[^']*'/g)) {
+        spans.push([base + q.index, base + q.index + q[0].length]);
+      }
+    }
+  }
   return spans;
+}
+
+function protectedRanges(text) {
+  return findProtectedRanges(text);
 }
 
 function mergeRanges(ranges) {
@@ -308,23 +331,14 @@ function mapSplicedOffset(origOffset, appliedGroups) {
   return origOffset + delta;
 }
 
-function computeBlankLinePatches(splicedText, round, appliedGroups) {
-  const emptied = appliedGroups.filter(g => g.applied.trim() === '' && g.original.trim() !== '');
-  if (!emptied.length) return [];
-  let ranges;
-  try {
-    ranges = textRanges(round.base, round.scope).ranges;
-  } catch {
-    return [];
-  }
+export function computeSeamBlankLinePatches(splicedText, seams, { ranges = [[0, splicedText.length]], trimEdges = false } = {}) {
+  if (!Array.isArray(seams) || !seams.length) return [];
   const byRange = new Map();
-  for (const [origStart, origEnd] of ranges) {
-    const rStart = mapSplicedOffset(origStart, appliedGroups);
-    const rEnd = mapSplicedOffset(origEnd, appliedGroups);
+  for (const [rStart, rEnd] of ranges) {
     if (rEnd <= rStart) continue;
-    for (const g of emptied) {
-      if (g.start < origStart || g.end > origEnd) continue;
-      const pos = mapSplicedOffset(g.start, appliedGroups);
+    for (const posRaw of seams) {
+      if (posRaw < rStart || posRaw > rEnd) continue;
+      const pos = Math.max(rStart, Math.min(rEnd, posRaw));
       let lineStart = pos;
       while (lineStart > rStart && splicedText[lineStart - 1] !== '\n' && splicedText[lineStart - 1] !== '\r') lineStart--;
       let lineEnd = pos;
@@ -370,6 +384,7 @@ function computeBlankLinePatches(splicedText, round, appliedGroups) {
       const hasAfter = gapEnd < rEnd;
       let inserted;
       if (hasBefore && hasAfter) inserted = Math.max(nlBefore, nlAfter) >= 2 ? eol + eol : eol;
+      else if (trimEdges) inserted = '';
       else if (!hasBefore && hasAfter) inserted = nlBefore >= 1 ? eol : '';
       else if (hasBefore && !hasAfter) inserted = nlAfter >= 1 ? eol : '';
       else inserted = '';
@@ -377,6 +392,32 @@ function computeBlankLinePatches(splicedText, round, appliedGroups) {
     }
   }
   return patches.sort((a, b) => a.start - b.start);
+}
+
+function computeBlankLinePatches(splicedText, round, appliedGroups) {
+  const emptied = appliedGroups.filter(g => g.applied.trim() === '' && g.original.trim() !== '');
+  if (!emptied.length) return [];
+  let ranges;
+  try {
+    ranges = textRanges(round.base, round.scope).ranges;
+  } catch {
+    return [];
+  }
+  const allPatches = [];
+  for (const [origStart, origEnd] of ranges) {
+    const rStart = mapSplicedOffset(origStart, appliedGroups);
+    const rEnd = mapSplicedOffset(origEnd, appliedGroups);
+    if (rEnd <= rStart) continue;
+    const seams = [];
+    for (const g of emptied) {
+      if (g.start < origStart || g.end > origEnd) continue;
+      seams.push(mapSplicedOffset(g.start, appliedGroups));
+    }
+    if (seams.length) {
+      allPatches.push(...computeSeamBlankLinePatches(splicedText, seams, { ranges: [[rStart, rEnd]], trimEdges: false }));
+    }
+  }
+  return allPatches.sort((a, b) => a.start - b.start);
 }
 
 export function rebuild(round, { collapseBlankLines } = {}) {

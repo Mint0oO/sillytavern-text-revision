@@ -320,7 +320,7 @@ export async function applyCharacterChanges(ui, undo = false) {
   ui.updateBusyControls();
   ui.say(undo ? '正在撤销角色修改并保存……' : '正在应用角色修改并保存……');
   try {
-    const changed = await commitCharacterScan(ui.c.context(), ui.characterScan, { undo });
+    const changed = await commitCharacterScan(ui.c.context(), ui.characterScan, { undo, settings: ui.c.settings() });
     if (!changed) { ui.say('没有需要应用的修改。'); return; }
     ui.say(undo ? '已撤销上次角色修改并保存。' : '已应用所选角色修改并保存。');
   } finally {

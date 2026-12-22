@@ -2,10 +2,14 @@ export const executionDescription = execution => execution === 'auto'
   ? '未单独设置的规则和分组，自动触发时应用修改并保存；手动检测先展示结果。仅提示项、冲突项仍需审阅。'
   : '未单独设置的规则和分组，检测后先展示结果，由你选择并应用。';
 
-export function renderSettingsView(s, { legend, slider, glyph }) {
+export function renderSettingsView(s, { legend, slider, glyph, showIncludeUser = false }) {
   const select = (id, options, value, attrs = '') => `<span class="tr-setting-select"><select id="${id}" ${attrs}>${options.map(([v, text]) => `<option value="${v}" ${v === value ? 'selected' : ''}>${text}</option>`).join('')}</select><svg class="tr-select-arrow" viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d="m2 4 4 4 4-4"/></svg></span>`;
   const field = (id, label, control, description = '', className = '') => `<div class="tr-setting ${className}"><label for="${id}">${label}</label><div class="tr-setting-control">${control}</div>${description ? `<p class="tr-meta tr-setting-help">${description}</p>` : ''}</div>`;
   const toggle = (id, label, checked, description = '') => `<div class="tr-setting-block"><label class="tr-setting tr-setting-toggle tr-plugin-switch"><span>${label}</span><span class="tr-setting-control"><input type="checkbox" role="switch" id="${id}" ${checked ? 'checked' : ''}></span></label>${description ? `<p class="tr-meta tr-setting-help">${description}</p>` : ''}</div>`;
+  const iu = s.includeUserMessages ?? {};
+  const includeUserRow = showIncludeUser
+    ? `<div class="tr-setting-block"><div class="tr-setting"><span id="tr-include-user-label">包含用户消息</span><div class="tr-setting-control tr-include-user-group" role="group" aria-labelledby="tr-include-user-label">${[['single', '当前楼层'], ['batch', '批量审查'], ['cleanup', '清理标签']].map(([key, text]) => `<label class="tr-include-user-item"><input type="checkbox" data-include-user="${key}" ${iu[key] ? 'checked' : ''}><span>${text}</span></label>`).join('')}</div></div><p class="tr-meta tr-setting-help">勾选后对应功能可选择和手动修订用户消息；自动检测仍仅处理 AI 回复。</p></div>`
+    : '';
   return `<div class="tr-settings">
     <section class="tr-settings-section" aria-labelledby="tr-running-title">
       <h3 id="tr-running-title" tabindex="-1">运行设置</h3>
@@ -14,6 +18,7 @@ export function renderSettingsView(s, { legend, slider, glyph }) {
       ${toggle('tr-character-revision', '启用角色修订', s.characterRevisionEnabled !== false, '开启后在面板顶部显示「角色」入口，用于手动检测角色卡、世界书与 User 人设；关闭后隐藏入口，不影响已有角色规则。')}
       ${toggle('tr-history-detection', '显示逐楼层检测入口', s.historyDetection !== false, '开启后显示每层检测图标；关闭后隐藏，不影响自动检测。')}
       ${toggle('tr-collapse-blank-lines', '删段后合并多余空行', s.collapseBlankLines !== false, '删除整段内容后，自动合并该处多出来的空白行，保留正常段落间距；不影响未改动区域。')}
+      ${includeUserRow}
       ${field('tr-rule-execution', '默认处理方式', select('tr-rule-execution', [['review', '人工审查'], ['auto', '自动应用']], s.ruleExecution ?? 'review', 'aria-describedby="tr-execution-help"'), `<span id="tr-execution-help" role="status">${executionDescription(s.ruleExecution)}</span>`, 'tr-setting-execution')}
     </section>
     <section class="tr-settings-section" aria-labelledby="tr-scope-title">

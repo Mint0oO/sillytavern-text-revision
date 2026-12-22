@@ -8,6 +8,10 @@ import { scanPrepared } from './scanner.js';
 import { stringifyRuleSet, parseRuleSet, applyRuleSet, MAX_RULE_SET_BYTES } from './rule-transfer.js';
 import { normalizeRuleGroups } from './rule-groups.js';
 import { setCharacterBodyGroupOverride, setCharacterBodyRuleOverride, resetCharacterBodyRules } from './character-scan.js';
+import {
+  ensureBodyPresets, switchBodyPreset, createBodyPreset, duplicateBodyPreset,
+  renameBodyPreset, deleteBodyPreset, prunePresetCharacterOverrides,
+} from './body-presets.js';
 import { button } from './ui-primitives.js';
 
 export function activeRuleScope(ui) {
@@ -59,6 +63,7 @@ function rulesViewArgs(ui) {
   return [store.rules, store.filters, settings.ruleExecution, { active: ui.ruleDeleteMode, selectedIds: ui.ruleDeleteIds }, {
     ...settings,
     mode: store.scope,
+    showBodyPresets: Boolean(ui.capabilities?.bodyPresets && store.scope === 'body'),
     ruleGroups: store.groups,
     ungroupedEnabled: store.ungroupedEnabled,
     collapsedRuleGroups: store.collapsed,
@@ -89,7 +94,7 @@ export function refreshRulesList(ui) {
 export function exportRules(ui) {
   const store = ruleStore(ui);
   const payload = store.scope === 'character'
-    ? { rules: store.rules, ruleGroups: store.groups, ruleExecution: 'review' }
+    ? { rules: store.rules, ruleGroups: store.groups, ungroupedEnabled: store.ungroupedEnabled, ruleExecution: 'review' }
     : ui.c.settings();
   const text = stringifyRuleSet(payload);
   const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
@@ -115,9 +120,13 @@ export function exportRawRules(ui) {
 
 export async function openRuleImport(ui, file) {
   if (file.size > MAX_RULE_SET_BYTES) throw new Error('JSON 文件超过 25 MB，无法导入。');
+  const storeBefore = ruleStore(ui);
+  const lockedScope = storeBefore.scope;
+  const lockedPresetId = ui.c.settings().activeBodyPresetId ?? null;
   const imported = parseRuleSet(await file.text());
-  const store = ruleStore(ui);
-  ui.ruleScope = store.scope;
+  const store = ruleStore(ui, lockedScope);
+  ui.ruleScope = lockedScope;
+  ui.ruleImportMeta = { scope: lockedScope, presetId: lockedPresetId };
   ui.ruleImport = imported;
   const mode = store.showExecution ? (imported.ruleExecution === 'auto' ? '自动应用' : '人工审查') : '人工审查';
   const examples = imported.rules.slice(0, 5).map(rule => `<li>${esc(rule.find)}</li>`).join('');
@@ -132,13 +141,22 @@ export async function openRuleImport(ui, file) {
 export function importRules(ui, mode) {
   if (!ui.ruleImport) throw new Error('请重新选择要导入的 JSON 文件。');
   const settings = ui.c.settings();
-  const store = ruleStore(ui, ui.ruleScope ?? activeRuleScope(ui));
+  const meta = ui.ruleImportMeta;
+  if (meta?.scope === 'body' && meta.presetId && settings.activeBodyPresetId && meta.presetId !== settings.activeBodyPresetId) {
+    throw new Error('读取文件期间规则预设已切换，请重新导入。');
+  }
+  const store = ruleStore(ui, meta?.scope ?? ui.ruleScope ?? activeRuleScope(ui));
   const result = applyRuleSet(store.rules, ui.ruleImport, mode, store.groups, { forceReview: !store.showExecution });
   store.setRules(result.rules);
   store.setGroups(result.groups);
+  if (mode === 'replace' && typeof result.ungroupedEnabled === 'boolean') {
+    store.setUngroupedEnabled(result.ungroupedEnabled);
+  }
   if (store.showExecution && result.ruleExecution) settings.ruleExecution = result.ruleExecution;
+  if (store.scope === 'body' && mode === 'replace') prunePresetCharacterOverrides(settings);
   ui.c.saveSettings();
   ui.ruleId = null;
+  ui.ruleImportMeta = null;
   ui.ruleDrafts.clear();
   ui.importModal.close();
   ui.render();
@@ -228,7 +246,79 @@ export function handleRuleChoiceSummaryClick(ui, e) {
   return true;
 }
 
+function afterBodyPresetChanged(ui, message) {
+  ui.ruleDeleteMode = false;
+  ui.ruleDeleteIds.clear();
+  ui.ruleDrafts.clear();
+  ui.ruleId = null;
+  ui.ruleOriginal = null;
+  ui.collapsedRuleGroups.clear();
+  ui.previewId = (ui.previewId ?? 0) + 1;
+  if (ui.batchSession) ui.batchSession.snapshotDirty = true;
+  ui.c.saveSettings();
+  ui.render();
+  if (message) ui.say(message);
+}
+
+function assertPresetSwitchAllowed(ui) {
+  ui.c.assertIdle?.();
+  if (ui.ruleModal?.open) throw new Error('请先完成或取消当前规则编辑。');
+  if (ui.hasUnappliedBatchEdits?.()) {
+    if (!globalThis.confirm('当前批量审查还有未应用的手工修改，切换预设后需重新检测，确定继续吗？')) return false;
+  }
+  return true;
+}
+
 export async function handleRulesClick(ui, data, b) {
+  if (data.action === 'switch-body-preset' && data.presetId) {
+    if (!assertPresetSwitchAllowed(ui)) return true;
+    const s = ui.c.settings();
+    ensureBodyPresets(s);
+    if (switchBodyPreset(s, data.presetId)) {
+      afterBodyPresetChanged(ui, `已切换到预设「${s.activeBodyPresetName}」。`);
+    }
+    return true;
+  }
+  if (data.action === 'create-body-preset') {
+    if (!assertPresetSwitchAllowed(ui)) return true;
+    const name = globalThis.prompt?.('输入新预设名称：', '新预设');
+    if (name === null || name === undefined) return true;
+    const s = ui.c.settings();
+    createBodyPreset(s, name);
+    afterBodyPresetChanged(ui, `已创建并切换到预设「${s.activeBodyPresetName}」。`);
+    return true;
+  }
+  if (data.action === 'duplicate-body-preset') {
+    if (!assertPresetSwitchAllowed(ui)) return true;
+    const s = ui.c.settings();
+    ensureBodyPresets(s);
+    const name = globalThis.prompt?.('输入副本预设名称：', `${s.activeBodyPresetName} 副本`);
+    if (name === null || name === undefined) return true;
+    duplicateBodyPreset(s, name);
+    afterBodyPresetChanged(ui, `已复制并切换到预设「${s.activeBodyPresetName}」。`);
+    return true;
+  }
+  if (data.action === 'rename-body-preset') {
+    const s = ui.c.settings();
+    ensureBodyPresets(s);
+    const name = globalThis.prompt?.('输入新的预设名称：', s.activeBodyPresetName);
+    if (name === null || name === undefined) return true;
+    renameBodyPreset(s, s.activeBodyPresetId, name);
+    ui.c.saveSettings();
+    ui.render();
+    ui.say(`预设已重命名为「${s.activeBodyPresetName}」。`);
+    return true;
+  }
+  if (data.action === 'delete-body-preset') {
+    if (!assertPresetSwitchAllowed(ui)) return true;
+    const s = ui.c.settings();
+    ensureBodyPresets(s);
+    const delName = s.activeBodyPresetName;
+    if (!globalThis.confirm(`确定删除当前预设「${delName}」及其角色覆盖吗？此操作无法撤销。`)) return true;
+    deleteBodyPreset(s, s.activeBodyPresetId);
+    afterBodyPresetChanged(ui, `已删除预设「${delName}」，当前为「${s.activeBodyPresetName}」。`);
+    return true;
+  }
   if (data.ruleChoiceValue !== undefined) {
     const choice = b.closest('[data-rule-choice]');
     if (!choice || !ui.ruleDrafts.has(ui.ruleId)) return true;
@@ -290,6 +380,7 @@ export async function handleRulesClick(ui, data, b) {
       store.setRules(store.rules.map(rule => rule.groupId === group.id ? { ...rule, groupId: null } : rule));
       store.setGroups(store.groups.filter(item => item.id !== group.id));
       store.collapsed.delete(group.id);
+      if (store.scope === 'body') prunePresetCharacterOverrides(ui.c.settings());
       ui.c.saveSettings(); ui.render(); ui.say('分组已删除，组内规则已移到“未分组”。重新检测后生效。');
       return true;
     }
@@ -302,6 +393,7 @@ export async function handleRulesClick(ui, data, b) {
       store.setRules(store.rules.filter(rule => !ui.ruleDeleteIds.has(rule.id)));
       ui.ruleDeleteIds.forEach(id => ui.ruleDrafts.delete(id));
       ui.ruleDeleteMode = false; ui.ruleDeleteIds.clear();
+      if (store.scope === 'body') prunePresetCharacterOverrides(ui.c.settings());
       ui.c.saveSettings(); ui.render(); ui.say(`已删除 ${count} 条规则，重新检测后生效。`);
       return true;
     }
@@ -321,6 +413,7 @@ export async function handleRulesClick(ui, data, b) {
       const rule = store.rules.find(r => r.id === ui.ruleId);
       if (!rule || !globalThis.confirm('确定删除这条规则吗？此操作无法撤销。')) return true;
       store.setRules(store.rules.filter(r => r.id !== rule.id));
+      if (store.scope === 'body') prunePresetCharacterOverrides(ui.c.settings());
       ui.c.saveSettings(); ui.ruleDrafts.delete(rule.id); ui.ruleId = null; ui.ruleOriginal = null;
       ui.ruleModal.close(); ui.render(); ui.say('已删除此规则，重新检测后生效。');
       return true;

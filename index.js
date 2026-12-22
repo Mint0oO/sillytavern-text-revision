@@ -8,7 +8,7 @@ function init() {
   if (!globalThis.SillyTavern?.getContext) return;
   const getContext = () => SillyTavern.getContext();
   const c = new RevisionController(getContext, verifyChatSave, { verifyBatchSave: verifyBatchChatSave });
-  const ui = new RevisionUI(c, { floorSwitcher: true, batchReview: true });
+  const ui = new RevisionUI(c, { floorSwitcher: true, batchReview: true, cleanup: true, includeUserMessages: true, bodyPresets: true });
   ui.autoDetection = attachAutoDetection(c, ui);
   attachMessageButtons(c, ui);
 

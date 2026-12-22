@@ -3,7 +3,6 @@ import { isLegacyRule } from './rule-editor.js';
 import { effectiveRules, PRIORITY_LABELS } from './rule-groups.js';
 import { bodyRuleOverrideState } from './character-scan.js';
 const button = (text, attrs) => `<button type="button" ${attrs}>${text}</button>`;
-const hostIcon = (name, label, action) => button(`<i class="fa-solid fa-${name}" aria-hidden="true"></i>`, `class="tr-icon" data-action="${action}" aria-label="${label}" title="${label}"`);
 const chevronIcon = closed => `<svg class="tr-group-chevron ${closed ? 'tr-chevron-closed' : ''}" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`;
 
 // Keep collapsed rules readable on narrow screens. Regex groups often contain
@@ -197,15 +196,45 @@ export function renderRulesList(all, f, execution = 'review', deletion = {}, set
     ${searchTerm && !hasSearchHits ? '<p class="tr-meta">没有符合搜索的规则。</p>' : ''}`;
 }
 
+export function renderBodyPresetMenu(presets = []) {
+  const canDelete = presets.length > 1;
+  const items = presets.map(p => button(
+    `<span class="tr-menu-check" aria-hidden="true">${p.active ? '✓' : ''}</span><span class="tr-cleanup-rule-label">${esc(p.name)}</span>`,
+    `role="menuitem" class="tr-popover-item" data-action="switch-body-preset" data-preset-id="${esc(p.id)}" aria-pressed="${Boolean(p.active)}"`,
+  )).join('');
+  return `<div class="tr-inline-menu tr-preset-menu" role="menu" aria-label="规则预设">
+    ${items}
+    <div class="tr-menu-divider" role="separator"></div>
+    ${button('新建预设', 'role="menuitem" class="tr-popover-item" data-action="create-body-preset"')}
+    ${button('复制当前预设', 'role="menuitem" class="tr-popover-item" data-action="duplicate-body-preset"')}
+    ${button('重命名', 'role="menuitem" class="tr-popover-item" data-action="rename-body-preset"')}
+    ${button('删除预设', `role="menuitem" class="tr-popover-item" data-action="delete-body-preset"${canDelete ? '' : ' disabled'}`)}
+  </div>`;
+}
+
+export function renderRulesMoreMenu({ hasRules = false, hasUnsupported = false } = {}) {
+  return `<div class="tr-inline-menu tr-rules-more-menu" role="menu" aria-label="更多规则操作">
+    ${button('新建分组', 'role="menuitem" class="tr-popover-item" data-action="new-group"')}
+    ${button('批量删除', `role="menuitem" class="tr-popover-item" data-action="begin-rule-delete"${hasRules ? '' : ' disabled'}`)}
+    <div class="tr-menu-divider" role="separator"></div>
+    ${button('导入规则', 'role="menuitem" class="tr-popover-item" data-action="import-rules"')}
+    ${hasUnsupported
+      ? button('备份旧规则', 'role="menuitem" class="tr-popover-item" data-action="export-rules-raw"')
+      : button('导出规则', 'role="menuitem" class="tr-popover-item" data-action="export-rules"')}
+  </div>`;
+}
+
 export function renderRulesView(all, f, execution = 'review', deletion = {}, settings = {}) {
   const isCharacterMode = settings.mode === 'character';
   const deleteMode = Boolean(deletion.active);
-  const hasUnsupported = all.some(isLegacyRule);
   const executionStatus = isCharacterMode
     ? `<div class="tr-execution-status"><span>角色检测仅手动触发并人工审查</span></div>`
     : `<div class="tr-execution-status"><span>${ruleExecutionStatus(execution, settings)}</span><span class="tr-execution-hint" aria-hidden="true">可前往设置修改</span></div>`;
+  const presetBtn = !isCharacterMode && !deleteMode && settings.showBodyPresets
+    ? button(esc(settings.activeBodyPresetName || '默认预设'), 'class="tr-bar-btn tr-preset-trigger" data-action="toggle-preset-menu" aria-haspopup="menu" aria-expanded="false" title="切换或管理规则预设"')
+    : '';
   const ruleTools = deleteMode
     ? ''
-    : `${button('删除', `data-action="begin-rule-delete" ${all.length ? '' : 'disabled'}`)}${button('新增', 'data-action="new-rule"')}${hostIcon('file-import', '导入 JSON 规则集', 'import-rules')}${hasUnsupported ? button('备份旧规则', 'data-action="export-rules-raw"') : hostIcon('file-export', '导出 JSON 规则集', 'export-rules')}`;
-  return `<div class="tr-bar ${deleteMode ? 'tr-rule-delete-bar' : ''}"><div class="tr-rule-search"><input data-rule-filter="search" aria-label="搜索规则" placeholder="搜索" value="${esc(f.search)}">${button('×', `class="tr-search-clear" data-action="clear-rule-search" aria-label="清空搜索" title="清空搜索" ${f.search ? '' : 'disabled'}`)}</div>${deleteMode ? '' : `<div class="tr-group-create">${button('<span class="tr-group-long">＋ 新建分组</span><span class="tr-group-short">＋ 分组</span>', 'data-action="new-group" aria-label="新建分组"')}</div>`}<div class="tr-rule-tools">${ruleTools}</div></div>${executionStatus}<input id="tr-rule-import-file" type="file" accept=".json,application/json" hidden><div class="tr-rules-list">${renderRulesList(all, f, execution, deletion, settings)}</div>`;
+    : `<div class="tr-rule-tools">${button('新增', 'class="tr-bar-btn" data-action="new-rule"')}${button('⋯', 'class="tr-bar-btn tr-rules-more-trigger" data-action="toggle-rules-more" aria-haspopup="menu" aria-expanded="false" aria-label="更多规则操作" title="更多规则操作"')}</div>`;
+  return `<div class="tr-bar ${deleteMode ? 'tr-rule-delete-bar' : ''}">${presetBtn}<div class="tr-rule-search"><input data-rule-filter="search" aria-label="搜索规则" placeholder="搜索规则" value="${esc(f.search)}">${button('×', `class="tr-search-clear" data-action="clear-rule-search" aria-label="清空搜索" title="清空搜索" ${f.search ? '' : 'disabled'}`)}</div>${ruleTools}</div>${executionStatus}<input id="tr-rule-import-file" type="file" accept=".json,application/json" hidden><div class="tr-rules-list">${renderRulesList(all, f, execution, deletion, settings)}</div>`;
 }

@@ -2,20 +2,36 @@ import { DEFAULT_RULES, DEFAULT_EXCLUDE_TAGS, ENGINE_VERSION, applySelected, reb
 import { scanPrepared } from './scanner.js';
 import { HISTORY_FORMAT_VERSION, compactRound, boundHistory, migrateRounds, upsertRound, mergeBatchHistory, pinnedFloorKeys, stampReviewedMeta, hasReviewedFingerprints, restoreBase, restoreUndoGroups, textKey } from './history-store.js';
 import { effectiveRules, legacyPriorityValues, legacyPriorityRules, migrateRulePriorities } from './rule-groups.js';
+import { buildCleanupText, cleanupRulesKey, cleanupSummaryForScan } from './cleanup-engine.js';
+import { ensureBodyPresets } from './body-presets.js';
 
 export const KEY = 'text_revision';
 export const clone = value => structuredClone(value);
 export const chatKey = c => JSON.stringify([c.groupId ?? null, c.characterId ?? null, c.chatId ?? c.getCurrentChatId?.()]);
+export const hasActiveChat = c => Boolean(c && (c.chatId || c.getCurrentChatId?.()));
 export const swipeId = m => m?.swipe_id ?? 0;
-export const isReplySlot = m => Boolean(m && !m.is_user && !m.is_system && typeof m.mes === 'string');
-export const isReply = m => Boolean(isReplySlot(m) && m.mes.trim());
+export const messageRole = m => !m || m.is_system ? 'system' : (m.is_user ? 'user' : 'assistant');
+export const detectSwipeMode = m => Array.isArray(m?.swipes) ? 'swipes' : 'none';
+export const isMessageSlot = (m, { includeUser = false } = {}) => Boolean(m && !m.is_system && typeof m.mes === 'string' && (!m.is_user || includeUser));
+export const isEligibleMessage = (m, { includeUser = false } = {}) => Boolean(isMessageSlot(m, { includeUser }) && m.mes.trim());
+export const isReplySlot = m => isMessageSlot(m, { includeUser: false });
+export const isReply = m => isEligibleMessage(m, { includeUser: false });
 export const messageVersionKey = (message, sid = swipeId(message)) => {
-  const marker = message?.swipe_info?.[sid]?.gen_started ?? message?.swipe_info?.[sid]?.send_date ?? null;
+  const marker = message?.swipe_info?.[sid]?.gen_started ?? message?.swipe_info?.[sid]?.send_date ?? message?.send_date ?? null;
   return JSON.stringify([sid, marker]);
 };
-export const hasConsistentSwipe = (message, sid = swipeId(message), expectedText = message?.mes) => (
-  !Array.isArray(message?.swipes) || message.swipes[sid] === undefined || message.swipes[sid] === expectedText
-);
+export const hasConsistentSwipe = (message, sid = swipeId(message), expectedText = message?.mes) => {
+  if (!Array.isArray(message?.swipes)) return true;
+  if (message.swipes.length === 0 || !Number.isInteger(sid) || sid < 0) return false;
+  const slot = message.swipes[sid];
+  return slot === undefined || slot === expectedText;
+};
+export const hasStrictSwipe = (message, sid = swipeId(message), expectedText = message?.mes) => {
+  if (!Array.isArray(message?.swipes)) return true;
+  if (!Number.isInteger(sid) || sid < 0 || sid >= message.swipes.length) return false;
+  const slot = message.swipes[sid];
+  return typeof slot === 'string' && slot === expectedText;
+};
 export const rulesKey = settings => {
   const input = JSON.stringify([settings.enabled !== false, settings.ruleExecution ?? 'review', settings.ungroupedEnabled !== false, settings.rules, settings.ruleGroups]);
   let hash = 0xcbf29ce484222325n;
@@ -23,7 +39,7 @@ export const rulesKey = settings => {
   return `${input.length}:${hash.toString(16)}`;
 };
 
-export function locateMessageTarget(chat, target, { allowEmpty = false } = {}) {
+export function locateMessageTarget(chat, target, { allowEmpty = false, includeUser = false, expectedRole = null } = {}) {
   if (!Array.isArray(chat) || !target) throw new Error('所选楼层已不存在或身份无法确认，请重新选择该楼层。');
   let messageId = -1;
   if (target.messageUid) {
@@ -38,7 +54,12 @@ export function locateMessageTarget(chat, target, { allowEmpty = false } = {}) {
     if (messageId < 0) throw new Error('所选楼层已不存在或身份无法确认，请重新选择该楼层。');
   }
   const message = chat[messageId];
-  const ok = allowEmpty ? isReplySlot(message) : isReply(message);
+  const role = expectedRole ?? target.role ?? null;
+  if (role && messageRole(message) !== role) {
+    throw new Error('所选楼层消息角色已变化，请重新选择该楼层。');
+  }
+  const allowUser = Boolean(includeUser || role === 'user');
+  const ok = allowEmpty ? isMessageSlot(message, { includeUser: allowUser }) : isEligibleMessage(message, { includeUser: allowUser });
   if (!ok) throw new Error('所选楼层已不存在或不可编辑，请重新选择该楼层。');
   return { messageId, message };
 }
@@ -142,7 +163,9 @@ function locateServerMessageForItem(messages, item) {
   // If UID was not persisted before this commit, check the original slot strictly without ambiguity.
   if (!item.hadPersistedUid && Number.isInteger(item.messageId) && item.messageId >= 0 && item.messageId < messages.length) {
     const candidate = messages[item.messageId];
-    if (candidate && !candidate.extra?.[KEY]?.id && messageVersionKey(candidate, item.swipeId) === item.versionKey) {
+    const roleOk = !item.role || messageRole(candidate) === item.role;
+    const modeOk = !item.swipeMode || detectSwipeMode(candidate) === item.swipeMode;
+    if (candidate && !candidate.extra?.[KEY]?.id && roleOk && modeOk && messageVersionKey(candidate, item.swipeId) === item.versionKey) {
       return { state: 'found_no_uid', message: candidate, index: item.messageId };
     }
   }
@@ -178,6 +201,7 @@ export class RevisionController {
     // Runtime-only server baseline & persisted UID tracker (NEVER stored on round objects).
     this.serverBaseline = { chatKey: null, meta: null, known: false };
     this.persistedUids = new Set();
+    this.undoCleanup = null;
     this.getProtectedDraftFloors = () => new Set();
   }
   settings() {
@@ -192,7 +216,7 @@ export class RevisionController {
     s.characterRuleGroups ??= [];
     s.characterUngroupedEnabled ??= true;
     s.characterIncludeBodyRules ??= true;
-    s.characterBodyOverrides ??= { groups: {}, rules: {} };
+    ensureBodyPresets(s);
     if (!s.priorityLevelVersion) {
       const legacy = legacyPriorityValues(s.rules);
       const affected = legacyPriorityRules(s.rules);
@@ -210,6 +234,15 @@ export class RevisionController {
     s.ruleExecution ??= 'review';
     s.historyDetection ??= true;
     s.collapseBlankLines ??= true;
+    if (!s.includeUserMessages || typeof s.includeUserMessages !== 'object') {
+      s.includeUserMessages = { single: false, batch: false, cleanup: false };
+    } else {
+      s.includeUserMessages = {
+        single: Boolean(s.includeUserMessages.single),
+        batch: Boolean(s.includeUserMessages.batch),
+        cleanup: Boolean(s.includeUserMessages.cleanup),
+      };
+    }
     s.showLauncher ??= false;
     s.launcherTransparency ??= 0;
     s.launcherColor ??= 'theme';
@@ -242,6 +275,7 @@ export class RevisionController {
   resetBaseline(c = null) {
     this.serverBaseline = { chatKey: null, meta: null, known: false };
     this.persistedUids = new Set();
+    this.undoCleanup = null;
     if (c) this.ensureServerBaseline(c);
   }
   updateServerBaseline(c, meta, confirmedUids = []) {
@@ -323,7 +357,7 @@ export class RevisionController {
     try {
       const value = JSON.parse(sessionStorage.getItem('henge-pending-save-v1') || 'null');
       if (!value?.chatKey) return null;
-      if (value.kind === 'batch' && Array.isArray(value.items)) return value;
+      if ((value.kind === 'batch' || value.kind === 'cleanup') && Array.isArray(value.items)) return value;
       if (typeof value.text === 'string' || Array.isArray(value.items)) return value;
       return null;
     } catch { return null; }
@@ -340,9 +374,11 @@ export class RevisionController {
           status: p.status,
           undo: Boolean(p.undo),
           scanId: p.scanId ?? null,
+          operationId: p.operationId ?? null,
+          cleanupSummary: p.cleanupSummary ?? null,
           text: p.text,
           before: p.before,
-          identity: p.round ? { id: p.round.id, messageUid: p.round.messageUid, messageId: p.round.messageId, swipeId: p.round.swipeId, versionKey: p.round.versionKey, reviewed: p.round.reviewed } : p.identity,
+          identity: p.round ? { id: p.round.id, messageUid: p.round.messageUid, messageId: p.round.messageId, role: p.round.role ?? null, swipeMode: p.round.swipeMode ?? null, swipeId: p.round.swipeId, versionKey: p.round.versionKey, reviewed: p.round.reviewed } : p.identity,
           localPreMeta: p.localPreMeta ?? null,
           serverBaseMeta: p.serverBaseMeta ?? null,
           serverBaseMetaKnown: Boolean(p.serverBaseMetaKnown),
@@ -353,6 +389,8 @@ export class RevisionController {
             messageId: it.messageId,
             messageUid: it.messageUid,
             hadPersistedUid: Boolean(it.hadPersistedUid),
+            role: it.role ?? null,
+            swipeMode: it.swipeMode ?? null,
             swipeId: it.swipeId,
             versionKey: it.versionKey,
             before: it.before,
@@ -375,9 +413,12 @@ export class RevisionController {
       this.onChange({ type: 'pending-storage-failed' });
     }
   }
+  includeUserFor(mode = 'single') {
+    return Boolean(this.settings()?.includeUserMessages?.[mode]);
+  }
   current() { return this.history().find(r => r.id === this.selectedId) ?? this.history().at(-1); }
-  hasUndoableRound(message) {
-    if (!isReplySlot(message)) return false;
+  hasUndoableRound(message, { includeUser = false } = {}) {
+    if (!isMessageSlot(message, { includeUser })) return false;
     const uid = message.extra?.[KEY]?.id;
     if (!uid) return false;
     const sid = swipeId(message), vKey = messageVersionKey(message, sid);
@@ -387,23 +428,34 @@ export class RevisionController {
     return Boolean(round);
   }
   isInspectableReply(message) {
-    return Boolean(isReply(message) || this.hasUndoableRound(message));
+    return Boolean(isReply(message) || this.hasUndoableRound(message, { includeUser: false }));
+  }
+  isInspectableMessage(message, { mode = 'single', includeUser = this.includeUserFor(mode) } = {}) {
+    return Boolean(isEligibleMessage(message, { includeUser }) || this.hasUndoableRound(message, { includeUser: true }));
   }
   latestReply({ allowUndoable = false } = {}) {
     return (this.context().chat ?? []).findLastIndex(m => allowUndoable ? this.isInspectableReply(m) : isReply(m));
   }
-  captureTarget(messageId, { allowUndoable = false } = {}) {
-    const c = this.context(), message = c.chat[messageId];
-    const ok = allowUndoable ? this.isInspectableReply(message) : isReply(message);
-    if (!ok) throw new Error('所选楼层不是可检测的 AI 回复。');
-    return { chatKey: chatKey(c), message, messageUid: message.extra?.[KEY]?.id ?? null };
+  latestEligibleMessage(mode = 'single', { allowUndoable = false } = {}) {
+    const includeUser = this.includeUserFor(mode);
+    return (this.context().chat ?? []).findLastIndex(m => allowUndoable ? this.isInspectableMessage(m, { mode, includeUser }) : isEligibleMessage(m, { includeUser }));
   }
-  resolveTarget(target, { allowEmpty = false } = {}) {
+  captureTarget(messageId, { allowUndoable = false, includeUser = false } = {}) {
+    const c = this.context(), message = c.chat[messageId];
+    const ok = allowUndoable
+      ? (includeUser ? this.isInspectableMessage(message, { includeUser: true }) : this.isInspectableReply(message))
+      : isEligibleMessage(message, { includeUser });
+    if (!ok) throw new Error(includeUser ? '所选楼层不是可检测的消息。' : '所选楼层不是可检测的 AI 回复。');
+    return { chatKey: chatKey(c), message, messageUid: message.extra?.[KEY]?.id ?? null, role: messageRole(message) };
+  }
+  resolveTarget(target, { allowEmpty = false, includeUser } = {}) {
     const c = this.context();
     if (!target || target.chatKey !== chatKey(c)) throw new Error('聊天已切换，所选楼层已失效。');
-    const { messageId, message } = locateMessageTarget(c.chat, target, { allowEmpty });
+    const allowUser = includeUser !== undefined ? Boolean(includeUser) : (target.role === 'user' || this.includeUserFor('single'));
+    const { messageId, message } = locateMessageTarget(c.chat, target, { allowEmpty, includeUser: allowUser, expectedRole: target.role ?? null });
     target.message = message;
     target.messageUid ??= message.extra?.[KEY]?.id ?? null;
+    target.role ??= messageRole(message);
     return messageId;
   }
   locateRound(round, { allowEmpty = false } = {}) {
@@ -413,7 +465,9 @@ export class RevisionController {
     const matches = (c.chat ?? []).map((message, id) => message?.extra?.[KEY]?.id === round.messageUid ? id : -1).filter(id => id >= 0);
     if (matches.length !== 1) return -1;
     const msg = c.chat[matches[0]];
-    if (!(allow ? isReplySlot(msg) : isReply(msg))) return -1;
+    if (round.role && messageRole(msg) !== round.role) return -1;
+    const allowUser = round.role === 'user' || Boolean(round.undo) || this.includeUserFor('single');
+    if (!(allow ? isMessageSlot(msg, { includeUser: allowUser }) : isEligibleMessage(msg, { includeUser: allowUser }))) return -1;
     round.messageId = matches[0];
     return matches[0];
   }
@@ -469,14 +523,17 @@ export class RevisionController {
       return this.settings().enabled !== false && this.history().some(r => r.id === round.id);
     } catch { return false; }
   }
-  async detect(messageId = this.latestReply(), { auto = false, persist = true, signal, onReady = () => {} } = {}) {
+  async detect(messageId = this.latestReply(), { auto = false, persist = true, includeUser = !auto && this.includeUserFor('single'), signal, onReady = () => {} } = {}) {
     this.assertIdle();
     if (this.settings().enabled === false) throw new Error('插件已停用，请先在设置中启用。');
     const c = this.context();
     this.ensureServerBaseline(c);
     const m = c.chat[messageId];
     if (!c.chatId && !c.getCurrentChatId?.()) throw new Error('请先打开并保存一个聊天。');
-    if (!isReply(m)) throw new Error('当前没有可检测的 AI 回复。');
+    const allowUser = !auto && Boolean(includeUser);
+    if (!isEligibleMessage(m, { includeUser: allowUser })) throw new Error(allowUser ? '当前没有可检测的消息。' : '当前没有可检测的 AI 回复。');
+    const role = messageRole(m);
+    const sMode = detectSwipeMode(m);
     const sid = swipeId(m), vKey = messageVersionKey(m, sid);
     if (!hasConsistentSwipe(m, sid, m.mes)) throw new Error('正文与回复版本数据不一致，请先刷新或核对当前消息。');
     const sequence = this.detectionSequence, task = {};
@@ -487,7 +544,7 @@ export class RevisionController {
     checkCancelled();
     const settings = this.settings(), rules = clone(effectiveRules(settings.rules, settings.ruleGroups, settings.ungroupedEnabled !== false)), scope = normalizeScope(settings);
     const sKey = scopeKey(scope), rKey = rulesKey(settings);
-    const snapshot = { key: chatKey(c), target: this.captureTarget(messageId), text: m.mes, swipe: sid, versionKey: vKey, rules: rKey, scopeKey: sKey };
+    const snapshot = { key: chatKey(c), target: this.captureTarget(messageId, { includeUser: allowUser }), role, swipeMode: sMode, text: m.mes, swipe: sid, versionKey: vKey, rules: rKey, scopeKey: sKey, includeUser: allowUser };
     const existingUid = m.extra?.[KEY]?.id ?? null;
     const history = this.history();
     const previous = existingUid ? history.findLast(r => r.messageUid === existingUid && r.versionKey === vKey) : null;
@@ -507,13 +564,16 @@ export class RevisionController {
     if (pinnedBefore.size >= 10 && (!existingUid || !pinnedBefore.has(existingUid))) {
       throw new Error('已有 10 个楼层保留未应用的手工修改或草稿，请先应用或在「记录」页放弃其中至少一层后再检测新楼层。');
     }
-    const round = await scanPrepared(snapshot.text, rules, { scope, context: c, executionDefault: settings.ruleExecution, groups: settings.ruleGroups });
+    const executionDefault = role === 'user' ? 'review' : settings.ruleExecution;
+    const scanGroups = role === 'user' ? (settings.ruleGroups ?? []).map(g => ({ ...g, execution: 'review' })) : settings.ruleGroups;
+    const scanRules = role === 'user' ? rules.map(r => ({ ...r, execution: 'review' })) : rules;
+    const round = await scanPrepared(snapshot.text, scanRules, { scope, context: c, executionDefault, groups: scanGroups });
     checkCancelled();
     const now = this.context();
     let currentMessageId = -1;
-    try { currentMessageId = this.resolveTarget(snapshot.target); } catch { /* Report stale error below. */ }
+    try { currentMessageId = this.resolveTarget(snapshot.target, { includeUser: allowUser }); } catch { /* Report stale error below. */ }
     const currentMessage = now.chat[currentMessageId];
-    if (chatKey(now) !== snapshot.key || !currentMessage || currentMessage.mes !== snapshot.text || swipeId(currentMessage) !== snapshot.swipe || messageVersionKey(currentMessage, snapshot.swipe) !== snapshot.versionKey || !hasConsistentSwipe(currentMessage, snapshot.swipe, snapshot.text) || scopeKey(this.settings()) !== snapshot.scopeKey || rulesKey(this.settings()) !== snapshot.rules) {
+    if (chatKey(now) !== snapshot.key || !currentMessage || messageRole(currentMessage) !== snapshot.role || detectSwipeMode(currentMessage) !== snapshot.swipeMode || currentMessage.mes !== snapshot.text || swipeId(currentMessage) !== snapshot.swipe || messageVersionKey(currentMessage, snapshot.swipe) !== snapshot.versionKey || !hasConsistentSwipe(currentMessage, snapshot.swipe, snapshot.text) || scopeKey(this.settings()) !== snapshot.scopeKey || rulesKey(this.settings()) !== snapshot.rules) {
       throw new Error('检测期间正文或设置已变化，请重新检测。');
     }
     if (this.busy || this.pendingSave) throw new DetectionCancelledError();
@@ -527,7 +587,7 @@ export class RevisionController {
     const prior = this.history(), uid = currentMessage.extra[KEY].id;
     const priorVersion = prior.findLast(item => item.messageUid === uid && item.versionKey === vKey);
     round.log = clone(priorVersion?.log ?? []);
-    Object.assign(round, { rulesKey: snapshot.rules, chatKey: chatKey(now), messageId: currentMessageId, messageUid: uid, swipeId: sid, versionKey: vKey, version: priorVersion?.version ?? 1 + Math.max(0, ...prior.filter(item => item.messageUid === uid).map(item => item.version ?? 1)), number: (now.chatMetadata[KEY]?.total ?? 0) + 1 });
+    Object.assign(round, { rulesKey: snapshot.rules, chatKey: chatKey(now), messageId: currentMessageId, messageUid: uid, role: snapshot.role, swipeMode: snapshot.swipeMode, swipeId: sid, versionKey: vKey, version: priorVersion?.version ?? 1 + Math.max(0, ...prior.filter(item => item.messageUid === uid).map(item => item.version ?? 1)), number: (now.chatMetadata[KEY]?.total ?? 0) + 1 });
     const stored = upsertRound(now.chatMetadata[KEY]?.rounds ?? [], round, { pinnedFloors: pinnedNow });
     now.chatMetadata[KEY] = { ...now.chatMetadata[KEY], formatVersion: HISTORY_FORMAT_VERSION, total: round.number, rounds: stored };
     this.runtimeRounds.set(round.id, round);
@@ -597,13 +657,75 @@ export class RevisionController {
     const pending = this.pendingSave;
     if (!pending || pending.chatKey !== chatKey(this.context())) throw new Error('当前聊天没有待确认的保存。');
     const startKey = pending.chatKey;
-    const isBatch = pending.kind === 'batch' && Array.isArray(pending.items);
+    const isMulti = (pending.kind === 'batch' || pending.kind === 'cleanup') && Array.isArray(pending.items);
+    const kind = pending.kind === 'cleanup' ? 'cleanup' : isMulti ? 'batch' : 'single';
     this.busy = true;
     this.onChange({ type: 'busy' });
+    const validateAllPhase1 = (liveC, items, modeLabel) => {
+      const resolved = [];
+      const seenMessages = new Set();
+      for (const item of items) {
+        const found = this._resolvePendingTarget(liveC, item);
+        if (!found) {
+          pending.status = 'diverged';
+          this.savePendingState();
+          throw new Error(`${item.floorLabel ?? ''} 身份缺失或重复，无法安全${modeLabel}；请核对后选择以服务器为准。`);
+        }
+        const { index: liveIndex, message: msg } = found;
+        if (seenMessages.has(msg)) {
+          pending.status = 'diverged';
+          this.savePendingState();
+          throw new Error('多个待确认项指向同一条消息，已保留冲突状态；请核对后选择以服务器为准。');
+        }
+        seenMessages.add(msg);
+        const sid = swipeId(msg);
+        if (sid !== item.swipeId || messageVersionKey(msg, sid) !== item.versionKey) {
+          pending.status = 'diverged';
+          this.savePendingState();
+          throw new Error(`${item.floorLabel ?? ''} 当前回复版本已变化，插件不会覆盖另一版本；请核对后选择处理方式。`);
+        }
+        if (item.role && messageRole(msg) !== item.role) {
+          pending.status = 'diverged';
+          this.savePendingState();
+          throw new Error(`${item.floorLabel ?? ''} 消息角色已变化，已保留冲突状态。`);
+        }
+        if (item.swipeMode && detectSwipeMode(msg) !== item.swipeMode) {
+          pending.status = 'diverged';
+          this.savePendingState();
+          throw new Error(`${item.floorLabel ?? ''} 回复版本结构已变化，已保留冲突状态。`);
+        }
+        if (msg.mes !== item.after && msg.mes !== item.before) {
+          pending.status = 'diverged';
+          this.savePendingState();
+          throw new Error(modeLabel === '回滚' ? '服务器仍是旧稿，但本地正文已被外部修改；插件不会覆盖本地正文。' : '检测到本地正文已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
+        }
+        if (Array.isArray(msg.swipes)) {
+          if (msg.swipes.length === 0 || !Number.isInteger(sid) || sid < 0) {
+            pending.status = 'diverged';
+            this.savePendingState();
+            throw new Error(`${item.floorLabel ?? ''} 回复版本槽位异常，已保留冲突状态。`);
+          }
+          const slot = msg.swipes[sid];
+          if (slot !== undefined && slot !== item.after && slot !== item.before && slot !== item.swipeText) {
+            pending.status = 'diverged';
+            this.savePendingState();
+            throw new Error(modeLabel === '回滚' ? '服务器仍是旧稿，但本地回复版本已被外部修改；插件不会覆盖。' : '检测到本地回复版本已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
+          }
+          // Both mes and active swipe slot must agree (never mix before & after).
+          if (slot !== undefined && slot !== msg.mes && !(msg.mes === item.before && slot === item.swipeText)) {
+            pending.status = 'diverged';
+            this.savePendingState();
+            throw new Error(`${item.floorLabel ?? ''} 正文与回复版本状态不一致，已保留冲突状态。`);
+          }
+        }
+        resolved.push({ item, msg, liveIndex });
+      }
+      return resolved;
+    };
     try {
       const c = this.context();
       let serverData = null;
-      if (isBatch) {
+      if (isMulti) {
         if (!this.verifyBatchSave) throw new Error('当前环境不支持批量保存确认。');
         serverData = await this.verifyBatchSave(c, pending, pending.expectedMeta, { serverBaseMeta: pending.serverBaseMeta, serverBaseMetaKnown: pending.serverBaseMetaKnown });
       } else {
@@ -620,96 +742,84 @@ export class RevisionController {
       }
       if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
 
-      // Check live local messages before aligning: NEVER overwrite third-party text C.
+      const liveC = this.context();
       const items = pending.items ?? [];
-      for (const item of items) {
-        const msg = this._findLiveMessageForPending(this.context(), item);
-        if (!msg) continue;
-        const sid = swipeId(msg);
-        if (msg.mes !== item.after && msg.mes !== item.before) {
-          pending.status = 'diverged';
-          this.savePendingState();
-          throw new Error('检测到本地正文已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
-        }
-        if (Array.isArray(msg.swipes) && msg.swipes[sid] !== item.after && msg.swipes[sid] !== item.before && msg.swipes[sid] !== item.swipeText) {
-          pending.status = 'diverged';
-          this.savePendingState();
-          throw new Error('检测到本地回复版本已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
-        }
-      }
+      // Phase 1: Validate every target strictly before mutating any state.
+      const resolved = validateAllPhase1(liveC, items, '对齐');
 
-      // Align local state with confirmed server state before releasing lock.
+      // Phase 2: Align local state with confirmed server state before releasing lock.
       if (serverData?.metadata) {
-        this.context().chatMetadata[KEY] = clone(serverData.metadata[KEY] ?? this.context().chatMetadata[KEY]);
+        liveC.chatMetadata[KEY] = clone(serverData.metadata[KEY] ?? liveC.chatMetadata[KEY]);
       } else if (pending.expectedMeta) {
-        this.context().chatMetadata[KEY] = clone(pending.expectedMeta);
+        liveC.chatMetadata[KEY] = clone(pending.expectedMeta);
       }
-      for (const item of items) {
-        const msg = this._findLiveMessageForPending(this.context(), item);
-        if (!msg) continue;
-        const sid = swipeId(msg);
+      for (const { item, msg, liveIndex } of resolved) {
         msg.mes = item.after;
-        if (Array.isArray(msg.swipes)) msg.swipes[sid] = item.after;
+        if (Array.isArray(msg.swipes)) msg.swipes[item.swipeId] = item.after;
         if (item.messageUid) { msg.extra ??= {}; msg.extra[KEY] ??= {}; msg.extra[KEY].id = item.messageUid; }
-        this.context().updateMessageBlock(item.messageId, msg);
+        liveC.updateMessageBlock(liveIndex, msg);
       }
-      if (isBatch) this.runtimeRounds.clear();
+      if (isMulti) this.runtimeRounds.clear();
+      if (kind === 'cleanup') {
+        if (pending.undo) {
+          this.undoCleanup = null;
+        } else if (resolved.length) {
+          this.undoCleanup = {
+            operationId: pending.operationId ?? newId(),
+            chatKey: startKey,
+            summary: pending.cleanupSummary ?? null,
+            items: resolved.map(({ item }) => ({
+              messageUid: item.messageUid,
+              role: item.role ?? 'assistant',
+              swipeMode: item.swipeMode ?? 'none',
+              swipeId: item.swipeId,
+              versionKey: item.versionKey,
+              before: item.before,
+              after: item.after,
+              floorLabel: item.floorLabel,
+            })),
+          };
+        }
+      }
       const confirmedUids = items.map(it => it.messageUid).filter(Boolean);
-      this.updateServerBaseline(this.context(), this.context().chatMetadata?.[KEY] ?? null, confirmedUids);
+      this.updateServerBaseline(liveC, liveC.chatMetadata?.[KEY] ?? null, confirmedUids);
       this.pendingSave = null;
       this.savePendingState();
-      return { status: 'saved', kind: isBatch ? 'batch' : 'single', scanId: pending.scanId ?? null, plan: pending };
+      return { status: 'saved', kind, scanId: pending.scanId ?? null, plan: pending };
     } catch (error) {
       if (isDetectionCancelled(error)) throw error;
       if (error instanceof SaveConflictError && error.status === 'old') {
         if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
-        // Check local live messages before rolling back to old text.
+        const liveC = this.context();
         const items = pending.items ?? [];
-        for (const item of items) {
-          const msg = this._findLiveMessageForPending(this.context(), item);
-          if (!msg) continue;
-          const sid = swipeId(msg);
-          if (msg.mes !== item.after && msg.mes !== item.before) {
-            pending.status = 'diverged';
-            this.savePendingState();
-            throw new Error('服务器仍是旧稿，但本地正文已被外部修改；插件不会覆盖本地正文。');
-          }
-          if (Array.isArray(msg.swipes) && msg.swipes[sid] !== item.after && msg.swipes[sid] !== item.before && msg.swipes[sid] !== item.swipeText) {
-            pending.status = 'diverged';
-            this.savePendingState();
-            throw new Error('服务器仍是旧稿，但本地回复版本已被外部修改；插件不会覆盖。');
-          }
-        }
+        const resolved = validateAllPhase1(liveC, items, '回滚');
         let clean = true;
         if (typeof pending.restore === 'function') {
           const result = pending.restore();
           if (result === false) clean = false;
         } else if (items.length) {
-          for (const item of items) {
-            const msg = this._findLiveMessageForPending(this.context(), item);
-            if (!msg) { clean = false; continue; }
+          for (const { item, msg, liveIndex } of resolved) {
             if (!restoreMessageFields(msg, item.swipeId, item, item.after, { rollbackUid: true })) clean = false;
-            this.context().updateMessageBlock(item.messageId, msg);
+            try { liveC.updateMessageBlock(liveIndex, msg); } catch { clean = false; }
           }
           const targetMeta = pending.serverBaseMetaKnown ? pending.serverBaseMeta : pending.localPreMeta;
-          if (targetMeta === null) delete this.context().chatMetadata[KEY];
-          else if (targetMeta !== undefined) this.context().chatMetadata[KEY] = clone(targetMeta);
-          if (pending.hadTainted) this.context().chatMetadata.tainted = pending.oldTainted;
-          else delete this.context().chatMetadata.tainted;
+          if (targetMeta === null) delete liveC.chatMetadata[KEY];
+          else if (targetMeta !== undefined) liveC.chatMetadata[KEY] = clone(targetMeta);
+          if (pending.hadTainted) liveC.chatMetadata.tainted = pending.oldTainted;
+          else delete liveC.chatMetadata.tainted;
           this.runtimeRounds.clear();
         } else if (pending.round) {
-          // Fallback for legacy persisted single pendingSave without items array.
-          const m = this.context().chat[pending.round.messageId];
-          if (m && m.extra?.[KEY]?.id === pending.round.messageUid && m.mes === pending.text) {
-            m.mes = pending.before;
-            if (Array.isArray(m.swipes)) m.swipes[pending.round.swipeId] = pending.before;
-            this.context().updateMessageBlock(pending.round.messageId, m);
-          } else if (m && m.mes !== pending.before) {
+          const found = this._resolvePendingTarget(liveC, { messageUid: pending.round.messageUid, messageId: pending.round.messageId, hadPersistedUid: Boolean(pending.round.messageUid), role: pending.round.role ?? null, swipeMode: pending.round.swipeMode ?? null, swipeId: pending.round.swipeId, versionKey: pending.round.versionKey });
+          if (found && found.message.mes === pending.text && swipeId(found.message) === pending.round.swipeId) {
+            found.message.mes = pending.before;
+            if (Array.isArray(found.message.swipes)) found.message.swipes[pending.round.swipeId] = pending.before;
+            liveC.updateMessageBlock(found.index, found.message);
+          } else if (!found || found.message.mes !== pending.before) {
             clean = false;
           }
           if (pending.localPreMeta !== undefined) {
-            if (pending.localPreMeta === null) delete this.context().chatMetadata[KEY];
-            else this.context().chatMetadata[KEY] = clone(pending.localPreMeta);
+            if (pending.localPreMeta === null) delete liveC.chatMetadata[KEY];
+            else liveC.chatMetadata[KEY] = clone(pending.localPreMeta);
           }
           this.runtimeRounds.clear();
         }
@@ -718,12 +828,12 @@ export class RevisionController {
           this.savePendingState();
           throw new Error('回滚时部分内容无法确认恢复，已保持冲突保护，请核对后选择以服务器为准。');
         }
-        const metaAfter = this.context().chatMetadata?.[KEY] ?? null;
-        if (pending.serverBaseMetaKnown) this.updateServerBaseline(this.context(), pending.serverBaseMeta);
+        const metaAfter = liveC.chatMetadata?.[KEY] ?? null;
+        if (pending.serverBaseMetaKnown) this.updateServerBaseline(liveC, pending.serverBaseMeta);
         else this.serverBaseline = { chatKey: startKey, meta: clone(metaAfter), known: false };
         this.pendingSave = null;
         this.savePendingState();
-        return { status: 'old', kind: isBatch ? 'batch' : 'single', scanId: pending.scanId ?? null, plan: pending };
+        return { status: 'old', kind, scanId: pending.scanId ?? null, plan: pending };
       }
       if (error instanceof SaveConflictError && error.status === 'diverged') {
         pending.status = 'diverged';
@@ -748,26 +858,29 @@ export class RevisionController {
       const { metadata, messages } = await fetchServerChat(c);
       if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
       const items = pending.items ?? [];
+      const alignPairs = [];
       let canAlign = items.length > 0 && messages.length === c.chat.length;
       if (canAlign) {
         for (const item of items) {
           const found = locateServerMessageForItem(messages, item);
-          if (found.state === 'missing' || found.state === 'ambiguous') { canAlign = false; break; }
+          const localFound = this._resolvePendingTarget(c, item);
+          if (found.state === 'missing' || found.state === 'ambiguous' || !localFound) { canAlign = false; break; }
+          if (item.role && messageRole(found.message) !== item.role) { canAlign = false; break; }
+          alignPairs.push({ found, localFound });
         }
       }
       let reloaded = false;
       if (canAlign) {
-        for (const item of items) {
-          const found = locateServerMessageForItem(messages, item);
-          const localMsg = this._findLiveMessageForPending(c, item) ?? c.chat[found.index];
-          if (!localMsg) { canAlign = false; break; }
+        for (const { found, localFound } of alignPairs) {
+          const localMsg = localFound.message;
           localMsg.mes = found.message.mes;
           if (Array.isArray(found.message.swipes)) localMsg.swipes = clone(found.message.swipes);
+          else if (found.message.swipes === undefined) delete localMsg.swipes;
           if (found.message.extra && typeof found.message.extra === 'object') {
             if (found.message.extra[KEY] !== undefined) { localMsg.extra ??= {}; localMsg.extra[KEY] = clone(found.message.extra[KEY]); }
             else if (localMsg.extra?.[KEY]) delete localMsg.extra[KEY];
           }
-          c.updateMessageBlock(found.index, localMsg);
+          c.updateMessageBlock(localFound.index, localMsg);
         }
       }
       if (!canAlign) {
@@ -795,15 +908,30 @@ export class RevisionController {
       this.onChange();
     }
   }
-  _findLiveMessageForPending(c, item) {
+  _resolvePendingTarget(c, item) {
+    const chat = c.chat ?? [];
     if (item.messageUid) {
-      const matches = (c.chat ?? []).filter(m => m?.extra?.[KEY]?.id === item.messageUid);
+      const matches = [];
+      for (let i = 0; i < chat.length; i++) {
+        if (chat[i]?.extra?.[KEY]?.id === item.messageUid) matches.push({ index: i, message: chat[i] });
+      }
       if (matches.length === 1) return matches[0];
       if (matches.length > 1) return null;
     }
-    const candidate = c.chat?.[item.messageId];
-    if (candidate && !item.hadPersistedUid && messageVersionKey(candidate, item.swipeId) === item.versionKey) return candidate;
+    if (!item.hadPersistedUid && Number.isInteger(item.messageId) && item.messageId >= 0 && item.messageId < chat.length) {
+      const candidate = chat[item.messageId];
+      if (!candidate) return null;
+      const roleOk = !item.role || messageRole(candidate) === item.role;
+      const modeOk = !item.swipeMode || detectSwipeMode(candidate) === item.swipeMode;
+      const existingUid = candidate.extra?.[KEY]?.id;
+      if (roleOk && modeOk && (!existingUid || existingUid === item.messageUid) && messageVersionKey(candidate, item.swipeId) === item.versionKey) {
+        return { index: item.messageId, message: candidate };
+      }
+    }
     return null;
+  }
+  _findLiveMessageForPending(c, item) {
+    return this._resolvePendingTarget(c, item)?.message ?? null;
   }
   _createRollbackGuard(c, items, preMeta, expectedMeta, hadTainted, oldTainted, { rollbackUid = false } = {}) {
     return () => {
@@ -811,8 +939,14 @@ export class RevisionController {
       for (const item of items) {
         const m = item.liveMessage;
         if (!m) { clean = false; continue; }
+        const curSid = swipeId(m);
+        if (curSid !== item.swipeId || messageVersionKey(m, curSid) !== item.versionKey || (item.role && messageRole(m) !== item.role)) {
+          clean = false;
+          continue;
+        }
         if (!restoreMessageFields(m, item.swipeId, item, item.after, { rollbackUid })) clean = false;
-        try { c.updateMessageBlock(item.messageId, m); } catch { clean = false; }
+        const idx = c.chat?.indexOf?.(m);
+        try { c.updateMessageBlock(idx >= 0 ? idx : item.messageId, m); } catch { clean = false; }
       }
       if (expectedMeta === null || sameJson(c.chatMetadata?.[KEY] ?? null, expectedMeta)) {
         if (preMeta === null) delete c.chatMetadata[KEY];
@@ -944,18 +1078,40 @@ export class RevisionController {
         const prevText = group.applied ?? group.original, nextText = previous?.applied ?? previous?.original;
         return prevText === nextText ? [] : [{ before: prevText, after: nextText, rule: '撤销上次应用', automatic: false, operationId, time }];
       });
+      const prevMeta = copy.undo.prevReviewMeta ?? null;
+      const canRestoreReviewed = Boolean(
+        prevMeta
+          ? (prevMeta.reviewed && prevMeta.engineVersion && prevMeta.reviewedRulesKey && prevMeta.reviewedScopeKey && prevMeta.expectedKey === textKey(copy.undo.text))
+          : false
+      );
       copy.expected = copy.undo.text;
       copy.groups = copy.undo.groups;
       copy.blankLinePatches = copy.undo.blankLinePatches ?? [];
-      copy.reviewed = copy.undo.reviewed;
+      copy.reviewed = canRestoreReviewed;
       copy.log = [...(copy.log ?? []), ...reversals];
       copy.undo = null;
-      if (copy.reviewed) {
-        stampReviewedMeta(copy, { engineVersion: ENGINE_VERSION, rulesKey: rulesKey(settings), scopeKey: scopeKey(normalizeScope(settings)), expectedKey: textKey(copy.expected) });
+      if (canRestoreReviewed) {
+        stampReviewedMeta(copy, {
+          engineVersion: prevMeta.engineVersion,
+          rulesKey: prevMeta.reviewedRulesKey,
+          scopeKey: prevMeta.reviewedScopeKey,
+          expectedKey: prevMeta.expectedKey,
+        });
+      } else {
+        copy.reviewedRulesKey = null;
+        copy.reviewedScopeKey = null;
       }
       changed = 1;
     } else {
+      const prevReviewMeta = {
+        reviewed: Boolean(copy.reviewed),
+        engineVersion: copy.engineVersion ?? null,
+        reviewedRulesKey: copy.reviewedRulesKey ?? copy.rulesKey ?? null,
+        reviewedScopeKey: copy.reviewedScopeKey ?? (copy.scope !== undefined ? scopeKey(copy.scope) : null),
+        expectedKey: textKey(before),
+      };
       changed = applySelected(copy, { automatic, collapseBlankLines });
+      if (changed && copy.undo) copy.undo.prevReviewMeta = prevReviewMeta;
       copy.reviewed = automatic ? !copy.groups.some(g => !g.kept && g.matches.some(m => !m.done)) : true;
       if (copy.reviewed) {
         stampReviewedMeta(copy, { engineVersion: ENGINE_VERSION, rulesKey: rulesKey(settings), scopeKey: scopeKey(normalizeScope(settings)), expectedKey: textKey(copy.expected) });
@@ -973,6 +1129,9 @@ export class RevisionController {
         if (typeof beforeWrite === 'function') await beforeWrite();
         const liveC = this.context();
         const m = this.target(round, before, { allowEmpty });
+        if (automatic && messageRole(m) !== 'assistant') {
+          throw new Error('自动应用仅允许修改 AI 回复。');
+        }
         if (m !== m0 && !this.sameTarget({ chatKey: chatKey(liveC), message: m, messageUid: m.extra?.[KEY]?.id }, { chatKey: round.chatKey, message: m0, messageUid: round.messageUid })) {
           throw new Error('正文身份已变化，请重新检测。');
         }
@@ -988,6 +1147,8 @@ export class RevisionController {
           messageId: round.messageId,
           messageUid: round.messageUid,
           hadPersistedUid,
+          role: messageRole(m),
+          swipeMode: detectSwipeMode(m),
           swipeId: sid,
           versionKey: round.versionKey,
           before,
@@ -1076,102 +1237,23 @@ export class RevisionController {
       this.onChange();
     }
   }
-  async commitBatch(batchScan, { undo = false, undoBatch = null, signal } = {}) {
+  async commitMultiMessagePlan({
+    kind = 'batch',
+    chatKey: targetChatKey,
+    scanId = null,
+    operationId = null,
+    undo = false,
+    cleanupSummary = null,
+    planItems = [],
+    allowEmpty = undo,
+    validateBeforeQueue = null,
+    buildMetadata = null,
+    onConfirmed = null,
+    signal,
+    errorPrefix = '未能确认批量保存成功，修改建议仍保留。',
+  }) {
     this.assertIdle();
-    const c = this.context();
-    const settings = this.settings();
-    if (!batchScan || batchScan.chatKey !== chatKey(c)) throw new Error('聊天已切换，请重新进行批量检测。');
-    if (!undo) {
-      if (settings.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
-      if (batchScan.engineVersion !== ENGINE_VERSION || batchScan.rulesKey !== rulesKey(settings) || batchScan.scopeKey !== scopeKey(normalizeScope(settings))) {
-        throw new Error('规则或检测范围已变化，请重新检测后再应用。');
-      }
-    } else if (!undoBatch?.items?.length) {
-      throw new Error('没有可以撤销的批量修改。');
-    }
-
-    const collapseBlankLines = settings.collapseBlankLines !== false;
-    const rKey = rulesKey(settings), sKey = scopeKey(normalizeScope(settings));
-    const planItems = [];
-    const baseline = this.ensureServerBaseline(c);
-    const serverBaseMeta = clone(baseline.meta);
-    const serverBaseMetaKnown = Boolean(baseline.known);
-
-    if (undo) {
-      for (const u of undoBatch.items) {
-        planItems.push({
-          sectionId: u.sectionId,
-          target: clone(u.target),
-          messageUid: u.messageUid,
-          hadPersistedUid: true,
-          swipeId: u.swipeId,
-          versionKey: u.versionKey,
-          before: u.after,
-          after: u.before,
-          prevReviewState: clone(u.prevReviewState),
-          previousGroups: clone(u.previousGroups),
-          previousReviewed: u.previousReviewed,
-          previousBlankLinePatches: clone(u.previousBlankLinePatches ?? []),
-          floorLabel: u.floorLabel,
-          logEntries: u.reversals ?? [{ before: u.after, after: u.before, rule: '撤销上次批量应用', automatic: false, operationId: newId(), time: Date.now() }],
-          summary: u.summary,
-        });
-      }
-    } else {
-      const existingRounds = c.chatMetadata?.[KEY]?.rounds ?? [];
-      for (const section of batchScan.sections ?? []) {
-        const copy = clone(section.round);
-        const before = copy.expected;
-        const count = applySelected(copy, { automatic: false, collapseBlankLines });
-        if (!count) continue;
-        const uid = section.target.messageUid ?? section.message?.extra?.[KEY]?.id ?? newId();
-        const hadPersistedUid = this.isUidPersisted(c, section.target.messageUid);
-        const existingHist = existingRounds.findLast(item => (item.messageUid || '') === uid && item.versionKey === section.versionKey);
-        const prevReviewState = existingHist ? {
-          existed: true,
-          reviewed: Boolean(existingHist.reviewed),
-          engineVersion: existingHist.engineVersion ?? null,
-          reviewedRulesKey: existingHist.reviewedRulesKey ?? existingHist.rulesKey ?? null,
-          reviewedScopeKey: existingHist.reviewedScopeKey ?? (existingHist.scope !== undefined ? scopeKey(existingHist.scope) : null),
-          expectedKey: existingHist.expectedKey ?? null,
-        } : {
-          existed: false,
-          reviewed: false,
-          engineVersion: null,
-          reviewedRulesKey: null,
-          reviewedScopeKey: null,
-          expectedKey: null,
-        };
-        const newLogEntries = (copy.log ?? []).slice(section.round.log?.length ?? 0);
-        const reversals = [];
-        for (const group of copy.groups) {
-          const prevG = section.round.groups[group.id];
-          const prevText = group.applied ?? group.original;
-          const nextText = prevG?.applied ?? prevG?.original;
-          if (prevText !== nextText) reversals.push({ before: prevText, after: nextText, rule: '撤销上次批量应用', automatic: false, operationId: newId(), time: Date.now() });
-        }
-        planItems.push({
-          sectionId: section.id,
-          target: { chatKey: batchScan.chatKey, message: section.message, messageUid: section.target.messageUid ?? null },
-          messageUid: uid,
-          hadPersistedUid,
-          swipeId: section.swipeId,
-          versionKey: section.versionKey,
-          before,
-          after: copy.expected,
-          nextRound: copy,
-          prevReviewState,
-          previousGroups: clone(section.round.groups),
-          previousReviewed: Boolean(section.round.reviewed),
-          previousBlankLinePatches: clone(section.round.blankLinePatches ?? []),
-          reversals,
-          logEntries: newLogEntries,
-          summary: { count: copy.count ?? 0, fields: copy.groups?.length ?? 0 },
-        });
-      }
-    }
     if (!planItems.length) return { changed: 0, plan: null };
-
     this.busy = true;
     this.onChange({ type: 'busy' });
     try {
@@ -1179,34 +1261,75 @@ export class RevisionController {
         if (signal?.aborted) throw new DetectionCancelledError();
         const liveC = this.context();
         const liveSettings = this.settings();
-        if (chatKey(liveC) !== batchScan.chatKey) throw new Error('聊天已切换，请重新检测。');
-        if (!undo) {
-          if (liveSettings.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
-          if (batchScan.engineVersion !== ENGINE_VERSION || batchScan.rulesKey !== rulesKey(liveSettings) || batchScan.scopeKey !== scopeKey(normalizeScope(liveSettings))) {
-            throw new Error('规则或检测范围已变化，请重新检测后再应用。');
-          }
-        }
+        if (chatKey(liveC) !== targetChatKey) throw new Error('聊天已切换，请重新检测。');
+        if (typeof validateBeforeQueue === 'function') await validateBeforeQueue(liveC, liveSettings);
 
-        // Full pre-check across ALL floors before any mutation.
+        // Read server baseline INSIDE the write queue so queued draft saves are reflected.
+        const baseline = this.ensureServerBaseline(liveC);
+        const serverBaseMeta = clone(baseline.meta);
+        const serverBaseMetaKnown = Boolean(baseline.known);
+
+        // Phase 1: Full pre-check across ALL floors before any mutation.
         const resolvedItems = [];
+        const seenMessages = new Set();
+        const existingRounds = liveC.chatMetadata?.[KEY]?.rounds ?? [];
         for (const p of planItems) {
           let loc;
           try {
-            loc = locateMessageTarget(liveC.chat, { ...p.target, messageUid: (p.target.messageUid || p.hadPersistedUid) ? p.messageUid : null }, { allowEmpty: undo });
+            const lookupTarget = {
+              ...p.target,
+              messageUid: p.target?.messageUid ?? (p.hadPersistedUid ? p.messageUid : null),
+            };
+            loc = locateMessageTarget(liveC.chat, lookupTarget, {
+              allowEmpty: Boolean(allowEmpty || p.allowEmpty),
+              includeUser: Boolean(p.includeUser || p.role === 'user'),
+              expectedRole: p.role ?? p.target?.role ?? null,
+            });
           } catch (err) {
             throw new Error(`${p.floorLabel ?? ''} 身份校验失败：${err.message}`);
           }
           const { messageId, message: m } = loc;
+          if (seenMessages.has(m)) throw new Error(`${messageId}# 目标重复，整批未写入，请刷新楼层列表。`);
+          seenMessages.add(m);
           const sid = swipeId(m);
+          const role = messageRole(m);
+          const sMode = detectSwipeMode(m);
+          if (p.role && role !== p.role) throw new Error(`${messageId}# 消息角色已变化，整批未写入，请重新检测。`);
+          if (p.swipeMode && sMode !== p.swipeMode) throw new Error(`${messageId}# 回复版本结构已变化，整批未写入，请重新检测。`);
           if (sid !== p.swipeId || messageVersionKey(m, sid) !== p.versionKey || m.mes !== p.before || !hasConsistentSwipe(m, sid, p.before)) {
             throw new Error(`${messageId}# 正文或回复版本已变化，整批未写入，请重新检测。`);
           }
           if (isEditingInDom(messageId)) {
             throw new Error(`${messageId}# 正在酒馆正文中编辑，请先完成或取消编辑。`);
           }
+          // Resolve final UID and prevReviewState inside the write queue to prevent races.
+          const existingUid = m.extra?.[KEY]?.id ?? null;
+          const uid = existingUid ?? p.messageUid ?? newId();
+          const hadPersistedUid = this.isUidPersisted(liveC, existingUid);
+          const existingHist = existingRounds.findLast(item => (item.messageUid || '') === uid && item.versionKey === p.versionKey);
+          const prevReviewState = p.prevReviewState ?? (existingHist ? {
+            existed: true,
+            reviewed: Boolean(existingHist.reviewed),
+            engineVersion: existingHist.engineVersion ?? null,
+            reviewedRulesKey: existingHist.reviewedRulesKey ?? existingHist.rulesKey ?? null,
+            reviewedScopeKey: existingHist.reviewedScopeKey ?? (existingHist.scope !== undefined ? scopeKey(existingHist.scope) : null),
+            expectedKey: existingHist.expectedKey ?? null,
+          } : {
+            existed: false,
+            reviewed: false,
+            engineVersion: null,
+            reviewedRulesKey: null,
+            reviewedScopeKey: null,
+            expectedKey: null,
+          });
           resolvedItems.push({
             ...p,
             messageId,
+            messageUid: uid,
+            hadPersistedUid,
+            role,
+            swipeMode: sMode,
+            prevReviewState,
             floorLabel: `${messageId}#`,
             liveMessage: m,
             ...snapshotMessageFields(m, sid),
@@ -1216,7 +1339,6 @@ export class RevisionController {
         const localPreMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
         const hadTainted = Boolean(liveC.chatMetadata && Object.hasOwn(liveC.chatMetadata, 'tainted'));
         const oldTainted = liveC.chatMetadata?.tainted;
-        const nowTs = Date.now();
         let wroteBody = false, saveStarted = false, expectedMeta = null;
 
         const rollback = this._createRollbackGuard(liveC, resolvedItems, localPreMeta, null, hadTainted, oldTainted, { rollbackUid: true });
@@ -1224,7 +1346,6 @@ export class RevisionController {
 
         try {
           wroteBody = true;
-          const batchRecords = [];
           for (const item of resolvedItems) {
             const m = item.liveMessage;
             const sid = item.swipeId;
@@ -1235,49 +1356,11 @@ export class RevisionController {
             m.extra[KEY].id = item.messageUid;
             delete m.extra.token_count;
             if (m.swipe_info?.[sid]?.extra) delete m.swipe_info[sid].extra.token_count;
-
-            let revState;
-            if (undo) {
-              const pr = item.prevReviewState;
-              const canRestoreReviewed = Boolean(
-                pr?.existed && pr.reviewed && pr.engineVersion && pr.reviewedRulesKey && pr.reviewedScopeKey && pr.expectedKey === textKey(item.after)
-              );
-              revState = canRestoreReviewed
-                ? { reviewed: true, engineVersion: pr.engineVersion, reviewedRulesKey: pr.reviewedRulesKey, reviewedScopeKey: pr.reviewedScopeKey }
-                : { reviewed: false, engineVersion: null, reviewedRulesKey: null, reviewedScopeKey: null };
-            } else {
-              revState = { reviewed: true, engineVersion: ENGINE_VERSION, reviewedRulesKey: rKey, reviewedScopeKey: sKey };
-            }
-            batchRecords.push({
-              id: newId(),
-              chatKey: batchScan.chatKey,
-              messageUid: item.messageUid,
-              messageId: item.messageId,
-              swipeId: sid,
-              versionKey: item.versionKey,
-              expectedKey: textKey(item.after),
-              time: nowTs,
-              touchedAt: nowTs,
-              ...revState,
-              summary: item.summary,
-              log: item.logEntries,
-            });
           }
 
           liveC.chatMetadata.tainted = true;
           liveC.chatMetadata[KEY] ??= { formatVersion: HISTORY_FORMAT_VERSION, total: 0, rounds: [] };
-          const existingRounds = liveC.chatMetadata[KEY].rounds ?? [];
-          const pinnedFloors = this.protectedFloors(existingRounds);
-          // Also remove affected rounds from runtimeRounds before merging so persistDraft never overwrites them.
-          const affectedKeys = new Set(resolvedItems.map(it => `${it.messageUid}:${it.versionKey}`));
-          for (const [rid, rr] of [...this.runtimeRounds.entries()]) {
-            if (affectedKeys.has(`${rr.messageUid}:${rr.versionKey}`)) this.runtimeRounds.delete(rid);
-          }
-          liveC.chatMetadata[KEY] = {
-            ...liveC.chatMetadata[KEY],
-            formatVersion: HISTORY_FORMAT_VERSION,
-            rounds: mergeBatchHistory(existingRounds, batchRecords, { pinnedFloors }),
-          };
+          if (typeof buildMetadata === 'function') buildMetadata(liveC, resolvedItems);
           expectedMeta = clone(liveC.chatMetadata[KEY]);
           const expectedMetaJson = JSON.stringify(expectedMeta);
 
@@ -1285,13 +1368,26 @@ export class RevisionController {
             liveC.updateMessageBlock(item.messageId, item.liveMessage);
           }
           const assertAllStable = () => {
-            if (chatKey(this.context()) !== batchScan.chatKey) throw new Error('保存期间聊天已切换，整批已中止。');
-            if (JSON.stringify(this.context().chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
+            const nowC = this.context();
+            if (chatKey(nowC) !== targetChatKey) throw new Error('保存期间聊天已切换，整批已中止。');
+            if (JSON.stringify(nowC.chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
               throw new Error('保存期间历史元数据发生变化，整批已中止。');
             }
+            const uidIndex = new Map();
+            const dupUids = new Set();
+            for (let i = 0; i < (nowC.chat ?? []).length; i++) {
+              const id = nowC.chat[i]?.extra?.[KEY]?.id;
+              if (!id) continue;
+              if (uidIndex.has(id)) dupUids.add(id);
+              else uidIndex.set(id, { index: i, message: nowC.chat[i] });
+            }
             for (const item of resolvedItems) {
-              const loc = locateMessageTarget(this.context().chat, { messageUid: item.messageUid }, { allowEmpty: true });
-              if (loc.message !== item.liveMessage || loc.message.mes !== item.after || messageVersionKey(loc.message, item.swipeId) !== item.versionKey || !hasConsistentSwipe(loc.message, item.swipeId, item.after)) {
+              if (dupUids.has(item.messageUid)) throw new Error(`${item.floorLabel} 保存期间身份重复，整批已中止。`);
+              const entry = uidIndex.get(item.messageUid);
+              if (!entry) throw new Error(`${item.floorLabel} 保存期间已不存在，整批已中止。`);
+              const nowM = entry.message;
+              const nowSid = swipeId(nowM);
+              if (nowM !== item.liveMessage || messageRole(nowM) !== item.role || detectSwipeMode(nowM) !== item.swipeMode || nowSid !== item.swipeId || nowM.mes !== item.after || messageVersionKey(nowM, nowSid) !== item.versionKey || !hasConsistentSwipe(nowM, nowSid, item.after)) {
                 throw new Error(`${item.floorLabel} 保存期间正文发生变化，整批已中止。`);
               }
             }
@@ -1313,7 +1409,8 @@ export class RevisionController {
             throw new Error('当前环境未配置批量保存校验器。');
           }
           this.updateServerBaseline(liveC, liveC.chatMetadata?.[KEY] ?? null, resolvedItems.map(it => it.messageUid));
-          return { changed: resolvedItems.length, plan: { kind: 'batch', scanId: batchScan.id, undo, items: resolvedItems } };
+          if (typeof onConfirmed === 'function') onConfirmed(resolvedItems);
+          return { changed: resolvedItems.length, plan: { kind, scanId, operationId, undo, items: resolvedItems } };
         } catch (error) {
           if (isDetectionCancelled(error)) {
             if (wroteBody && !saveStarted) runRollback();
@@ -1323,7 +1420,7 @@ export class RevisionController {
             const clean = expectedMeta === null ? rollback() : runRollback();
             if (!clean) {
               this.pendingSave = {
-                kind: 'batch', mode: 'body', chatKey: batchScan.chatKey, scanId: batchScan.id, undo,
+                kind, mode: 'body', chatKey: targetChatKey, scanId, operationId, cleanupSummary, undo,
                 status: 'diverged', localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, hadTainted, oldTainted,
                 items: resolvedItems, restore: runRollback,
               };
@@ -1331,20 +1428,288 @@ export class RevisionController {
             }
           } else if (wroteBody) {
             this.pendingSave = {
-              kind: 'batch', mode: 'body', chatKey: batchScan.chatKey, scanId: batchScan.id, undo,
+              kind, mode: 'body', chatKey: targetChatKey, scanId, operationId, cleanupSummary, undo,
               status: error instanceof SaveConflictError && error.status === 'diverged' ? 'diverged' : 'unconfirmed',
               localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, hadTainted, oldTainted,
               items: resolvedItems, restore: runRollback,
             };
             this.savePendingState();
           }
-          throw new Error(`未能确认批量保存成功，修改建议仍保留。${error.message}`);
+          throw new Error(`${errorPrefix}${error.message}`);
         }
-      }, batchScan.chatKey);
+      }, targetChatKey);
     } finally {
       this.busy = false;
       this.onChange();
     }
+  }
+  async commitBatch(batchScan, { undo = false, undoBatch = null, signal } = {}) {
+    this.assertIdle();
+    const c = this.context();
+    const settings = this.settings();
+    if (!batchScan || batchScan.chatKey !== chatKey(c)) throw new Error('聊天已切换，请重新进行批量检测。');
+    if (!undo) {
+      if (settings.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
+      if (batchScan.engineVersion !== ENGINE_VERSION || batchScan.rulesKey !== rulesKey(settings) || batchScan.scopeKey !== scopeKey(normalizeScope(settings))) {
+        throw new Error('规则或检测范围已变化，请重新检测后再应用。');
+      }
+      if (Boolean(batchScan.includeUser) !== this.includeUserFor('batch')) {
+        throw new Error('用户消息设置已变化，请重新检测后再应用。');
+      }
+    } else if (!undoBatch?.items?.length) {
+      throw new Error('没有可以撤销的批量修改。');
+    }
+
+    const collapseBlankLines = settings.collapseBlankLines !== false;
+    const rKey = rulesKey(settings), sKey = scopeKey(normalizeScope(settings));
+    const planItems = [];
+
+    if (undo) {
+      for (const u of undoBatch.items) {
+        planItems.push({
+          sectionId: u.sectionId,
+          target: clone(u.target),
+          messageUid: u.messageUid,
+          hadPersistedUid: true,
+          role: u.role ?? u.target?.role ?? 'assistant',
+          swipeMode: u.swipeMode ?? null,
+          includeUser: true,
+          swipeId: u.swipeId,
+          versionKey: u.versionKey,
+          before: u.after,
+          after: u.before,
+          prevReviewState: clone(u.prevReviewState),
+          previousGroups: clone(u.previousGroups),
+          previousReviewed: u.previousReviewed,
+          previousBlankLinePatches: clone(u.previousBlankLinePatches ?? []),
+          floorLabel: u.floorLabel,
+          logEntries: u.reversals ?? [{ before: u.after, after: u.before, rule: '撤销上次批量应用', automatic: false, operationId: newId(), time: Date.now() }],
+          summary: u.summary,
+        });
+      }
+    } else {
+      for (const section of batchScan.sections ?? []) {
+        const copy = clone(section.round);
+        const before = copy.expected;
+        const count = applySelected(copy, { automatic: false, collapseBlankLines });
+        if (!count) continue;
+        const newLogEntries = (copy.log ?? []).slice(section.round.log?.length ?? 0);
+        const reversals = [];
+        for (const group of copy.groups) {
+          const prevG = section.round.groups[group.id];
+          const prevText = group.applied ?? group.original;
+          const nextText = prevG?.applied ?? prevG?.original;
+          if (prevText !== nextText) reversals.push({ before: prevText, after: nextText, rule: '撤销上次批量应用', automatic: false, operationId: newId(), time: Date.now() });
+        }
+        planItems.push({
+          sectionId: section.id,
+          target: { chatKey: batchScan.chatKey, message: section.message, messageUid: section.target.messageUid ?? null, role: section.role ?? section.target?.role ?? null },
+          role: section.role ?? section.target?.role ?? null,
+          swipeMode: section.swipeMode ?? null,
+          includeUser: Boolean(batchScan.includeUser),
+          swipeId: section.swipeId,
+          versionKey: section.versionKey,
+          before,
+          after: copy.expected,
+          nextRound: copy,
+          previousGroups: clone(section.round.groups),
+          previousReviewed: Boolean(section.round.reviewed),
+          previousBlankLinePatches: clone(section.round.blankLinePatches ?? []),
+          reversals,
+          logEntries: newLogEntries,
+          summary: { count: copy.count ?? 0, fields: copy.groups?.length ?? 0 },
+        });
+      }
+    }
+    if (!planItems.length) return { changed: 0, plan: null };
+
+    const nowTs = Date.now();
+    return this.commitMultiMessagePlan({
+      kind: 'batch',
+      chatKey: batchScan.chatKey,
+      scanId: batchScan.id,
+      undo,
+      planItems,
+      signal,
+      validateBeforeQueue: (_liveC, liveSettings) => {
+        if (undo) return;
+        if (liveSettings.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
+        if (batchScan.engineVersion !== ENGINE_VERSION || batchScan.rulesKey !== rulesKey(liveSettings) || batchScan.scopeKey !== scopeKey(normalizeScope(liveSettings))) {
+          throw new Error('规则或检测范围已变化，请重新检测后再应用。');
+        }
+        if (Boolean(batchScan.includeUser) !== this.includeUserFor('batch')) {
+          throw new Error('用户消息设置已变化，请重新检测后再应用。');
+        }
+      },
+      buildMetadata: (liveC, resolvedItems) => {
+        const batchRecords = resolvedItems.map(item => {
+          let revState;
+          if (undo) {
+            const pr = item.prevReviewState;
+            const canRestoreReviewed = Boolean(
+              pr?.existed && pr.reviewed && pr.engineVersion && pr.reviewedRulesKey && pr.reviewedScopeKey && pr.expectedKey === textKey(item.after)
+            );
+            revState = canRestoreReviewed
+              ? { reviewed: true, engineVersion: pr.engineVersion, reviewedRulesKey: pr.reviewedRulesKey, reviewedScopeKey: pr.reviewedScopeKey }
+              : { reviewed: false, engineVersion: null, reviewedRulesKey: null, reviewedScopeKey: null };
+          } else {
+            revState = { reviewed: true, engineVersion: ENGINE_VERSION, reviewedRulesKey: rKey, reviewedScopeKey: sKey };
+          }
+          return {
+            id: newId(),
+            chatKey: batchScan.chatKey,
+            messageUid: item.messageUid,
+            messageId: item.messageId,
+            swipeId: item.swipeId,
+            versionKey: item.versionKey,
+            expectedKey: textKey(item.after),
+            time: nowTs,
+            touchedAt: nowTs,
+            ...revState,
+            summary: item.summary,
+            log: item.logEntries,
+          };
+        });
+        const existingRounds = liveC.chatMetadata[KEY].rounds ?? [];
+        const pinnedFloors = this.protectedFloors(existingRounds);
+        const affectedKeys = new Set(resolvedItems.map(it => `${it.messageUid}:${it.versionKey}`));
+        for (const [rid, rr] of [...this.runtimeRounds.entries()]) {
+          if (affectedKeys.has(`${rr.messageUid}:${rr.versionKey}`)) this.runtimeRounds.delete(rid);
+        }
+        liveC.chatMetadata[KEY] = {
+          ...liveC.chatMetadata[KEY],
+          formatVersion: HISTORY_FORMAT_VERSION,
+          rounds: mergeBatchHistory(existingRounds, batchRecords, { pinnedFloors }),
+        };
+      },
+    });
+  }
+  async commitCleanup(cleanupScan, { undo = false, undoCleanup = this.undoCleanup, signal } = {}) {
+    this.assertIdle();
+    const c = this.context();
+    const settings = this.settings();
+    const currentChatKey = chatKey(c);
+    if (undo) {
+      if (!undoCleanup?.items?.length || undoCleanup.chatKey !== currentChatKey) {
+        throw new Error('没有可以撤销的清理记录。');
+      }
+      const planItems = undoCleanup.items.map(u => ({
+        target: { chatKey: currentChatKey, messageUid: u.messageUid, role: u.role },
+        messageUid: u.messageUid,
+        hadPersistedUid: true,
+        role: u.role,
+        swipeMode: u.swipeMode ?? null,
+        includeUser: true,
+        allowEmpty: true,
+        swipeId: u.swipeId,
+        versionKey: u.versionKey,
+        before: u.after,
+        after: u.before,
+        floorLabel: u.floorLabel,
+      }));
+      const opId = undoCleanup.operationId;
+      return this.commitMultiMessagePlan({
+        kind: 'cleanup',
+        chatKey: currentChatKey,
+        operationId: opId,
+        undo: true,
+        allowEmpty: true,
+        planItems,
+        signal,
+        errorPrefix: '未能确认撤销清理保存成功。',
+        buildMetadata: liveC => {
+          const hist = Array.isArray(liveC.chatMetadata[KEY]?.cleanupHistory) ? liveC.chatMetadata[KEY].cleanupHistory : [];
+          liveC.chatMetadata[KEY] = {
+            ...liveC.chatMetadata[KEY],
+            formatVersion: HISTORY_FORMAT_VERSION,
+            cleanupHistory: hist.map(entry => entry.operationId === opId ? { ...entry, undone: true } : entry),
+          };
+        },
+        onConfirmed: () => {
+          this.undoCleanup = null;
+        },
+      });
+    }
+
+    if (!cleanupScan || cleanupScan.chatKey !== currentChatKey) throw new Error('聊天已切换，请重新扫描。');
+    if (settings.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
+    if (cleanupScan.cleanupKey !== cleanupRulesKey(settings) || Boolean(cleanupScan.includeUser) !== this.includeUserFor('cleanup')) {
+      throw new Error('清理规则或用户消息设置已变化，请重新扫描后再应用。');
+    }
+    const collapseBlankLines = settings.collapseBlankLines !== false;
+    const planItems = [];
+    for (const section of cleanupScan.sections ?? []) {
+      const picked = (section.blocks ?? []).filter(b => b.selected && !b.conflict);
+      if (!picked.length) continue;
+      const res = buildCleanupText(section.text, picked, { collapseBlankLines });
+      if (res.after === section.text) continue;
+      planItems.push({
+        target: { chatKey: cleanupScan.chatKey, message: section.message, messageUid: section.target?.messageUid ?? null, role: section.role },
+        role: section.role,
+        swipeMode: section.swipeMode ?? null,
+        includeUser: Boolean(cleanupScan.includeUser),
+        allowEmpty: res.becomesEmpty,
+        swipeId: section.swipeId,
+        versionKey: section.versionKey,
+        before: section.text,
+        after: res.after,
+      });
+    }
+    if (!planItems.length) return { changed: 0, plan: null };
+
+    const opId = newId();
+    const summary = cleanupSummaryForScan(cleanupScan, collapseBlankLines);
+    const summaryEntry = {
+      operationId: opId,
+      time: Date.now(),
+      floorCount: planItems.length,
+      blockCount: summary.blockCount,
+      removedChars: summary.removedChars,
+      rules: summary.rules,
+      undone: false,
+    };
+
+    return this.commitMultiMessagePlan({
+      kind: 'cleanup',
+      chatKey: cleanupScan.chatKey,
+      operationId: opId,
+      cleanupSummary: summaryEntry,
+      undo: false,
+      planItems,
+      signal,
+      errorPrefix: '未能确认清理保存成功，原内容已保护。',
+      validateBeforeQueue: (_liveC, liveSettings) => {
+        if (liveSettings.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
+        if (cleanupScan.cleanupKey !== cleanupRulesKey(liveSettings) || Boolean(cleanupScan.includeUser) !== this.includeUserFor('cleanup')) {
+          throw new Error('清理规则或用户消息设置已变化，请重新扫描后再应用。');
+        }
+      },
+      buildMetadata: liveC => {
+        const prev = Array.isArray(liveC.chatMetadata[KEY]?.cleanupHistory) ? liveC.chatMetadata[KEY].cleanupHistory : [];
+        liveC.chatMetadata[KEY] = {
+          ...liveC.chatMetadata[KEY],
+          formatVersion: HISTORY_FORMAT_VERSION,
+          cleanupHistory: [...prev, summaryEntry].slice(-50),
+        };
+      },
+      onConfirmed: resolvedItems => {
+        this.undoCleanup = {
+          operationId: opId,
+          chatKey: cleanupScan.chatKey,
+          summary: summaryEntry,
+          items: resolvedItems.map(it => ({
+            messageUid: it.messageUid,
+            role: it.role,
+            swipeMode: it.swipeMode,
+            swipeId: it.swipeId,
+            versionKey: it.versionKey,
+            before: it.before,
+            after: it.after,
+            floorLabel: it.floorLabel,
+          })),
+        };
+      },
+    });
   }
   selectedCount(round) { return round?.groups.filter(g => g.selected && ready(g)).length ?? 0; }
 }
@@ -1368,12 +1733,34 @@ export async function verifyChatSave(c, round, text, before, requireRecord = fal
   const serverBaseMeta = hasBase ? options.serverBaseMeta : undefined;
   const serverMetaMatchesBase = hasBase ? (serverBaseKnown && sameJson(metadata?.[KEY] ?? null, serverBaseMeta ?? null)) : true;
 
-  const m = messages[round.messageId];
-  if (!m) throw new SaveConflictError('diverged', '服务器消息已不存在。');
-  if (m.extra?.[KEY]?.id !== round.messageUid) {
-    const canOldNoUid = !options.hadPersistedUid && !m.extra?.[KEY]?.id && swipeId(m) === round.swipeId && messageVersionKey(m, round.swipeId) === round.versionKey && m.mes === before && hasConsistentSwipe(m, round.swipeId, before);
+  const loc = locateServerMessageForItem(messages, {
+    messageUid: round.messageUid,
+    messageId: round.messageId,
+    hadPersistedUid: Boolean(options.hadPersistedUid),
+    role: round.role ?? null,
+    swipeMode: round.swipeMode ?? null,
+    swipeId: round.swipeId,
+    versionKey: round.versionKey,
+  });
+  if (loc.state === 'ambiguous') throw new SaveConflictError('diverged', '服务器消息身份不唯一。');
+  if (loc.state === 'missing') {
+    const fallback = messages[round.messageId];
+    if (!fallback) throw new SaveConflictError('diverged', '服务器消息已不存在。');
+    const canOldNoUid = !options.hadPersistedUid && !fallback.extra?.[KEY]?.id && (!round.role || messageRole(fallback) === round.role) && (!round.swipeMode || detectSwipeMode(fallback) === round.swipeMode) && swipeId(fallback) === round.swipeId && messageVersionKey(fallback, round.swipeId) === round.versionKey && fallback.mes === before && hasConsistentSwipe(fallback, round.swipeId, before);
     if (canOldNoUid && serverMetaMatchesBase) throw new SaveConflictError('old', '服务器尚未保存这次修改。');
     throw new SaveConflictError('diverged', '服务器消息身份已变化。');
+  }
+  const m = loc.message;
+  if (loc.state === 'found_no_uid') {
+    const canOldNoUid = !options.hadPersistedUid && m.mes === before && hasConsistentSwipe(m, round.swipeId, before);
+    if (canOldNoUid && serverMetaMatchesBase) throw new SaveConflictError('old', '服务器尚未保存这次修改。');
+    throw new SaveConflictError('diverged', '服务器消息身份已变化。');
+  }
+  if (round.role && messageRole(m) !== round.role) {
+    throw new SaveConflictError('diverged', '服务器消息角色已变化。');
+  }
+  if (round.swipeMode && detectSwipeMode(m) !== round.swipeMode) {
+    throw new SaveConflictError('diverged', '服务器消息回复版本结构已变化。');
   }
   const sid = swipeId(m);
   if (sid !== round.swipeId || (round.versionKey && messageVersionKey(m, sid) !== round.versionKey)) {
@@ -1416,6 +1803,12 @@ export async function verifyBatchChatSave(c, plan, expectedMeta, { serverBaseMet
       throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器消息缺失或身份不唯一。`);
     }
     const m = loc.message;
+    if (item.role && messageRole(m) !== item.role) {
+      throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器消息角色已变化。`);
+    }
+    if (item.swipeMode && detectSwipeMode(m) !== item.swipeMode) {
+      throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器回复版本结构已变化。`);
+    }
     const sid = swipeId(m);
     if (sid !== item.swipeId || messageVersionKey(m, sid) !== item.versionKey) {
       throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器回复版本已变化。`);

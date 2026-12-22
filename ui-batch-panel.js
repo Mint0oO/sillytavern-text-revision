@@ -3,18 +3,22 @@ import { inlineHTML, proposal, ready, hasUnappliedManualEdits } from './engine.j
 import { clone, isDetectionCancelled } from './controller.js';
 import {
   inspectBatchFloors, createInitialBatchSelection, reconcileBatchSelection, rememberSelectionRefs,
-  applyBatchPreset, applyBatchRange, toggleBatchSkipReviewed, toggleBatchFloor,
-  countEffectiveBodyRules, summarizeScope, batchEditable, scanBatchFloors,
+  applyBatchPreset, applyBatchRecent, applyBatchRange, toggleBatchAll, batchAllCheckState,
+  toggleBatchSkipReviewed, toggleBatchFloor, selectedBatchFloors, formatFloorRangeLabel,
+  countEffectiveBodyRules, batchEditable, scanBatchFloors,
   allBatchGroups, locateBatchGroup, batchSectionSelectionState,
 } from './batch-scan.js';
 import { renderBatchSetup, renderBatchReview } from './batch-view.js';
 import { button } from './ui-primitives.js';
 import { renderPendingSaveBanner } from './ui-review-panel.js';
+import { normalizeScope, scopeKey } from './engine.js';
+import { chatKey, rulesKey } from './controller.js';
 
 export function createEmptyBatchSession() {
   return {
     phase: 'setup',
     snapshot: null,
+    snapshotDirty: false,
     selection: null,
     selectedRefs: null,
     scan: null,
@@ -46,13 +50,32 @@ export function hasUnappliedBatchEdits(ui) {
 export function loadBatchSnapshot(ui) {
   const session = ui.batchSession;
   const prevSnapshot = session.snapshot;
-  const prevSelection = session.selection ? { ...session.selection, selectedRefs: rememberSelectionRefs(prevSnapshot, session.selection) } : null;
+  const remembered = prevSnapshot && session.selection ? rememberSelectionRefs(prevSnapshot, session.selection) : null;
+  const prevSelection = session.selection ? { ...session.selection, prevFloors: remembered?.prevFloors ?? [], selectedRefs: remembered } : null;
   const snapshot = inspectBatchFloors(ui.c);
   const sameChat = prevSnapshot && prevSnapshot.chatKey === snapshot.chatKey;
   session.snapshot = snapshot;
+  session.snapshotDirty = false;
   session.selection = sameChat ? reconcileBatchSelection(snapshot, prevSelection) : createInitialBatchSelection(snapshot);
   session.phase = 'setup';
   ui.batchSelectionMap = null;
+}
+
+function isBatchSnapshotStale(ui) {
+  const session = ui.batchSession;
+  const snap = session?.snapshot;
+  if (!snap || session.snapshotDirty) return true;
+  const ctx = ui.c.context?.();
+  const s = ui.c.settings();
+  if (!ctx || snap.chatKey !== chatKey(ctx)) return true;
+  if (snap.rulesKey !== rulesKey(s)) return true;
+  if (Boolean(snap.includeUser) !== Boolean(ui.c.includeUserFor?.('batch'))) return true;
+  try {
+    if (snap.scopeKey !== scopeKey(normalizeScope(s))) return true;
+  } catch {
+    if (snap.scopeKey !== '') return true;
+  }
+  return false;
 }
 
 export function batchSelectionState(ui, scan = ui.batchSession?.scan) {
@@ -78,6 +101,17 @@ export function syncBatchSectionCheckboxes(ui, scan = ui.batchSession?.scan) {
 export function batchFooter(ui, scan = ui.batchSession?.scan) {
   const foot = ui.dialog.querySelector('.tr-foot');
   if (!foot) return;
+  if (ui.batchSession.phase === 'setup') {
+    const snap = ui.batchSession.snapshot;
+    const sel = ui.batchSession.selection;
+    const floors = snap?.floors ?? [];
+    if (!floors.length) { foot.innerHTML = ''; return; }
+    const selectedCount = selectedBatchFloors(snap, sel).length;
+    const ruleCount = countEffectiveBodyRules(ui.c.settings());
+    const canScan = selectedCount > 0 && ruleCount > 0;
+    foot.innerHTML = `<span class="tr-meta" data-batch-selected-count>已选 ${selectedCount} / ${floors.length} 层</span><div>${button('开始检测', `class="tr-primary" data-action="batch-scan" ${canScan ? '' : 'disabled'}`)}</div>`;
+    return;
+  }
   if (!scan || ui.batchSession.phase !== 'review') { foot.innerHTML = ''; return; }
   const editable = batchEditable(ui.c, scan);
   const rows = batchSelectionState(ui, scan);
@@ -87,10 +121,76 @@ export function batchFooter(ui, scan = ui.batchSession?.scan) {
   foot.innerHTML = `<label class="tr-check"><input type="checkbox" data-all ${rows.size && rows.size === selected ? 'checked' : ''} ${!editable || !rows.size ? 'disabled' : ''}>全选</label><div>${undoBtn}${button(`应用所选 ${selected}`, `class="tr-primary" data-action="batch-apply" ${!editable || !selected || ui.batchSession.edit || ui.c.busy ? 'disabled' : ''}`)}</div>`;
 }
 
+export function syncBatchSetupControls(ui) {
+  const session = ui.batchSession;
+  if (!session?.snapshot || !session?.selection) return;
+  const allBox = ui.dialog?.querySelector?.('[data-batch-all]');
+  if (!allBox) return;
+  const st = batchAllCheckState(session.snapshot, session.selection);
+  allBox.checked = st.checked;
+  allBox.indeterminate = st.indeterminate;
+  allBox.disabled = st.disabled;
+}
+
+export function syncBatchSelectionDOM(ui) {
+  const session = ui.batchSession;
+  const snapshot = session?.snapshot;
+  const selection = session?.selection;
+  if (!snapshot || !selection || !ui.dialog) return;
+  const floors = snapshot.floors ?? [];
+  const selected = selectedBatchFloors(snapshot, selection);
+  const selectedCount = selected.length;
+  const total = floors.length;
+  const ruleCount = countEffectiveBodyRules(ui.c.settings());
+  const canScan = selectedCount > 0 && ruleCount > 0;
+  const floorByKey = new Map(floors.map(f => [f.key, f]));
+
+  ui.dialog.querySelectorAll?.('[data-batch-floor]')?.forEach(input => {
+    const floor = floorByKey.get(input.dataset.batchFloor);
+    if (!floor) return;
+    const checked = selection.selectedKeys.has(floor.key);
+    input.checked = checked;
+    const entry = input.closest?.('.tr-batch-entry');
+    if (entry) entry.classList.toggle('tr-batch-entry-reviewed', Boolean(selection.skipReviewed && floor.reviewed && !checked));
+  });
+  syncBatchSetupControls(ui);
+  const rangeEl = ui.dialog.querySelector?.('.tr-bar-range');
+  if (rangeEl) rangeEl.textContent = total ? formatFloorRangeLabel(floors, selected) : '0#';
+  const topCountEl = ui.dialog.querySelector?.('[data-batch-top-count]');
+  if (topCountEl) topCountEl.textContent = `已选${selectedCount}/${total}层`;
+  const footCountEl = ui.dialog.querySelector?.('[data-batch-selected-count]');
+  if (footCountEl) footCountEl.textContent = `已选 ${selectedCount} / ${total} 层`;
+  const reasonEl = ui.dialog.querySelector?.('[data-batch-reason]');
+  if (reasonEl) {
+    const reason = ruleCount <= 0
+      ? '当前没有生效的正文规则，请先在「规则」中启用至少一条规则。'
+      : !selectedCount ? '请至少选择一个要检测的楼层。' : '';
+    reasonEl.textContent = reason;
+    reasonEl.hidden = !reason;
+  }
+  ui.dialog.querySelectorAll?.('[data-action="batch-scan"]')?.forEach(btn => {
+    btn.disabled = !canScan || Boolean(ui.c.busy);
+  });
+}
+
+function commitRecentInput(ui, raw, { inPlace = false } = {}) {
+  const session = ui.batchSession;
+  const inputEl = ui.dialog?.querySelector?.('[data-batch-recent-input]');
+  try {
+    applyBatchRecent(session.snapshot, session.selection, raw);
+  } catch (error) {
+    if (inputEl) inputEl.value = String(session.selection.recentCount ?? 10);
+    throw error;
+  }
+  ui.say('');
+  if (inPlace) syncBatchSelectionDOM(ui);
+  else ui.render();
+}
+
 export function renderBatchPanel(ui, modeButtonHtml = '') {
   const session = ui.batchSession;
   ui.batchSelectionMap = null;
-  const pendingHtml = renderPendingSaveBanner(ui);
+  const pendingHtml = renderPendingSaveBanner(ui) + (ui.renderCleanupNotice?.() ?? '');
   if (ui.c.settings().enabled === false) {
     ui.body(`${pendingHtml}<div class="tr-empty">插件已停用。可以在“设置”中重新启用。</div>`);
     return;
@@ -117,16 +217,17 @@ export function renderBatchPanel(ui, modeButtonHtml = '') {
     }
     return;
   }
-  if (!session.snapshot) loadBatchSnapshot(ui);
+  if (isBatchSnapshotStale(ui)) loadBatchSnapshot(ui);
   const settings = ui.c.settings();
   const html = renderBatchSetup({
     snapshot: session.snapshot,
     selection: session.selection,
     ruleCount: countEffectiveBodyRules(settings),
-    scopeSummary: summarizeScope(settings),
     modeButtonHtml,
   });
   ui.body(`${pendingHtml}${html}`);
+  syncBatchSetupControls(ui);
+  batchFooter(ui, null);
 }
 
 export function refreshBatchRows(ui, ids) {
@@ -365,6 +466,12 @@ export async function handleBatchClick(ui, data, b, e) {
     ui.render();
     return true;
   }
+  if (data.action === 'batch-apply-recent' && session.snapshot && session.selection) {
+    const inputEl = ui.dialog?.querySelector?.('[data-batch-recent-input]');
+    const raw = inputEl ? inputEl.value : session.selection.recentCount;
+    commitRecentInput(ui, raw, { inPlace: false });
+    return true;
+  }
   if (data.action === 'batch-apply-range' && session.snapshot && session.selection) {
     const matched = applyBatchRange(session.snapshot, session.selection, session.selection.rangeFrom, session.selection.rangeTo);
     ui.render();
@@ -491,10 +598,43 @@ export function handleBatchInput(ui, el) {
   return false;
 }
 
+export function handleBatchKeydown(ui, e) {
+  if (e.key !== 'Enter') return false;
+  const el = e.target;
+  const session = ui.batchSession;
+  if (!session?.snapshot || !session?.selection) return false;
+  if (el.hasAttribute?.('data-batch-recent-input')) {
+    e.preventDefault();
+    commitRecentInput(ui, el.value, { inPlace: false });
+    ui.dialog?.querySelector?.('[data-batch-recent-input]')?.focus({ preventScroll: true });
+    return true;
+  }
+  if (el.dataset?.batchRangeInput !== undefined) {
+    e.preventDefault();
+    const matched = applyBatchRange(session.snapshot, session.selection, session.selection.rangeFrom, session.selection.rangeTo);
+    ui.render();
+    ui.say(matched ? `已选中区间内 ${matched} 条消息。` : '所选区间内没有符合条件的消息。');
+    return true;
+  }
+  return false;
+}
+
 export function handleBatchChange(ui, el) {
   const session = ui.batchSession;
+  if (el.hasAttribute?.('data-batch-recent-input') && session.snapshot && session.selection) {
+    // Update selection DOM in place so blurring into a click on another control never drops that click.
+    commitRecentInput(ui, el.value, { inPlace: true });
+    return true;
+  }
+  if (el.hasAttribute?.('data-batch-all') && session.snapshot && session.selection) {
+    toggleBatchAll(session.snapshot, session.selection, el.checked);
+    ui.say('');
+    ui.render();
+    ui.dialog.querySelector('[data-batch-all]')?.focus({ preventScroll: true });
+    return true;
+  }
   if (el.dataset?.batchFloor !== undefined && session.selection) {
-    toggleBatchFloor(session.selection, el.dataset.batchFloor, el.checked);
+    toggleBatchFloor(session.snapshot, session.selection, el.dataset.batchFloor, el.checked);
     ui.render();
     ui.dialog.querySelector(`[data-batch-floor="${CSS.escape(el.dataset.batchFloor)}"]`)?.focus({ preventScroll: true });
     return true;

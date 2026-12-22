@@ -241,8 +241,16 @@ export function toggleWorldEntry(entries, selection, uid, checked) {
   return selection;
 }
 
-// Body-rule mirror override state for character rule management.
+// Body-rule mirror override state for character rule management (preset-isolated when migrated).
 export function ensureBodyOverrides(settings) {
+  if (settings.characterBodyOverridesByPreset && settings.activeBodyPresetId) {
+    const id = settings.activeBodyPresetId;
+    settings.characterBodyOverridesByPreset[id] ??= { groups: {}, rules: {} };
+    const ov = settings.characterBodyOverridesByPreset[id];
+    ov.groups ??= {};
+    ov.rules ??= {};
+    return ov;
+  }
   settings.characterBodyOverrides ??= { groups: {}, rules: {} };
   settings.characterBodyOverrides.groups ??= {};
   settings.characterBodyOverrides.rules ??= {};
@@ -255,7 +263,9 @@ export function bodyRuleOverrideState(settings = {}) {
   const bodyGroupIds = new Set(bodyGroups.map(g => g.id));
   const bodyGroupMap = new Map(bodyGroups.map(g => [g.id, g]));
   const bodyUngrouped = settings.ungroupedEnabled !== false;
-  const ov = settings.characterBodyOverrides ?? { groups: {}, rules: {} };
+  const ov = (settings.characterBodyOverridesByPreset && settings.activeBodyPresetId)
+    ? (settings.characterBodyOverridesByPreset[settings.activeBodyPresetId] ?? { groups: {}, rules: {} })
+    : (settings.characterBodyOverrides ?? { groups: {}, rules: {} });
   const ovGroups = ov.groups ?? {};
   const ovRules = ov.rules ?? {};
   const includeBody = settings.characterIncludeBodyRules !== false;
@@ -334,7 +344,11 @@ export function setCharacterBodyRuleOverride(settings, ruleId, enabled) {
 
 export function resetCharacterBodyRules(settings) {
   settings.characterIncludeBodyRules = true;
-  settings.characterBodyOverrides = { groups: {}, rules: {} };
+  if (settings.characterBodyOverridesByPreset && settings.activeBodyPresetId) {
+    settings.characterBodyOverridesByPreset[settings.activeBodyPresetId] = { groups: {}, rules: {} };
+  } else {
+    settings.characterBodyOverrides = { groups: {}, rules: {} };
+  }
 }
 
 export async function inspectCharacterContext(context) {
@@ -593,11 +607,25 @@ async function scanFieldText(text, rules, context) {
   }
 }
 
+export function characterRulesKey(settings = {}) {
+  let rules = [];
+  try {
+    rules = collectCharacterRules(settings).rules;
+  } catch {
+    return '';
+  }
+  const input = JSON.stringify(rules.map(r => [r.id, r.find, r.values, r.action, r.remove, r.priorityLevel, r.replacementMode]));
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < input.length; i++) hash = BigInt.asUintN(64, (hash ^ BigInt(input.charCodeAt(i))) * 0x100000001b3n);
+  return `${input.length}:${hash.toString(16)}`;
+}
+
 export async function scanCharacterTargets(context, snapshot, selection, settings, { signal } = {}) {
   if (settings?.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
   if (snapshot?.status !== 'ready') throw new Error(snapshot?.reason || '请先打开一个角色聊天。');
   const targets = selectedTargetsFromPlan(snapshot, selection);
   if (!targets.length) throw new Error('请至少勾选一项有内容的检测范围。');
+  const startCharRulesKey = characterRulesKey(settings);
   const { rules, charCount, bodyCount, includeBody } = collectCharacterRules(settings);
   if (!rules.length) throw new Error('当前没有生效的角色规则；请先在「角色规则」中添加规则或开启「正文规则」。');
 
@@ -641,9 +669,14 @@ export async function scanCharacterTargets(context, snapshot, selection, setting
     });
   }
 
+  if (characterRulesKey(settings) !== startCharRulesKey) {
+    throw new Error('扫描期间规则或预设已变化，请重新检测。');
+  }
+
   return {
     id: newId(),
     time: Date.now(),
+    characterRulesKey: startCharRulesKey,
     characterId: snapshot.characterId,
     avatar: snapshot.avatar,
     characterName: snapshot.characterName,
@@ -857,8 +890,11 @@ export async function saveSingleCharacterTarget(context, snapshot, targetId, nex
   return true;
 }
 
-export async function commitCharacterScan(context, scanResult, { undo = false, saveCharacter = saveCharacterPatch } = {}) {
+export async function commitCharacterScan(context, scanResult, { undo = false, settings = null, saveCharacter = saveCharacterPatch } = {}) {
   if (!scanResult) throw new Error('当前没有可应用的角色检测结果。');
+  if (!undo && settings && scanResult.characterRulesKey && characterRulesKey(settings) !== scanResult.characterRulesKey) {
+    throw new Error('规则或正文预设已变化，请重新检测角色内容后再应用。');
+  }
   let pendingSections = [];
   if (undo) {
     if (!scanResult.undoBatch?.sections?.length) throw new Error('没有可以撤销的修改。');

@@ -4,8 +4,12 @@ const BUTTON_CLASS = 'tr-message-scan';
 
 export function messageIdFromElement(element) {
   const message = element?.closest?.('.mes');
-  const messageId = Number(message?.getAttribute?.('mesid'));
-  return Number.isInteger(messageId) && messageId >= 0 ? messageId : -1;
+  const raw = message?.getAttribute?.('mesid');
+  if (raw === null || raw === undefined) return -1;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return -1;
+  const messageId = Number(trimmed);
+  return Number.isSafeInteger(messageId) && messageId >= 0 ? messageId : -1;
 }
 
 // Add one host-style action beside each rendered AI reply. Native host actions
@@ -25,7 +29,7 @@ export function attachMessageButtons(c, ui, root = document) {
     const messageId = messageIdFromElement(messageElement), message = c.context().chat[messageId];
     const existing = messageElement.querySelector(`.${BUTTON_CLASS}`);
     if (c.settings().historyDetection === false) { existing?.remove(); return; }
-    const inspectable = c.isInspectableReply ? c.isInspectableReply(message) : isReply(message);
+    const inspectable = c.isInspectableMessage ? c.isInspectableMessage(message, { mode: 'single' }) : (c.isInspectableReply ? c.isInspectableReply(message) : isReply(message));
     if (!inspectable) { existing?.remove(); return; }
     const edit = messageElement.querySelector('.mes_buttons .mes_edit');
     if (!edit) return;
@@ -47,7 +51,7 @@ export function attachMessageButtons(c, ui, root = document) {
   };
   const activate = action => {
     const messageId = messageIdFromElement(action), message = c.context().chat[messageId];
-    const inspectable = c.isInspectableReply ? c.isInspectableReply(message) : isReply(message);
+    const inspectable = c.isInspectableMessage ? c.isInspectableMessage(message, { mode: 'single' }) : (c.isInspectableReply ? c.isInspectableReply(message) : isReply(message));
     if (!inspectable) { action.remove(); ui.say('这条回复已不存在或不可检测。', true); return; }
     if (c.settings().enabled === false) { ui.say('插件已停用，请先在设置中启用。', true); return; }
     ui.run(() => ui.open(messageId, { force: false }));

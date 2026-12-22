@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderRulesView, summarizeRuleFind, ruleCountText, ruleExecutionStatus } from '../rules-view.js';
+import { renderRulesView, renderRulesMoreMenu, summarizeRuleFind, ruleCountText, ruleExecutionStatus } from '../rules-view.js';
 
 test('collapsed rule summaries hide regex group internals and preserve literal parentheses', () => {
   assert.equal(summarizeRuleFind('不是([^，。！？]+)，而是([^。！？]+)'), '不是*，而是*');
@@ -20,24 +20,28 @@ test('rules stay compact and expose modal editing controls', () => {
   const rule = { id: 'sentence', kind: 'regex', editorVersion: 1, find, values: ['$2'], action: 'replace' };
   const collapsed = renderRulesView([rule], { search: '' }, 'review');
   assert.match(collapsed, />不是\*，而是\*</);
-  assert.match(collapsed, /data-action="export-rules"/);
-  assert.match(collapsed, /data-action="import-rules"/);
-  assert.match(collapsed, /fa-file-export/);
-  assert.match(collapsed, /fa-file-import/);
+  assert.match(collapsed, /data-action="new-rule"/);
+  assert.match(collapsed, /data-action="toggle-rules-more"/);
+  assert.doesNotMatch(collapsed, /fa-file-export|fa-file-import/);
   assert.match(collapsed, /id="tr-rule-import-file"/);
-  assert.ok(collapsed.indexOf('data-action="begin-rule-delete"') < collapsed.indexOf('data-action="new-rule"'));
-  assert.ok(collapsed.indexOf('data-action="new-rule"') < collapsed.indexOf('data-action="import-rules"'));
-  assert.ok(collapsed.indexOf('data-action="import-rules"') < collapsed.indexOf('data-action="export-rules"'));
   assert.match(collapsed, />新增</);
+  assert.match(collapsed, />⋯</);
   assert.doesNotMatch(collapsed, /＋ 新增/);
   assert.match(collapsed, /自动检测，人工审查/);
   assert.doesNotMatch(collapsed, /data-screen="settings"|处理方式：/);
   assert.doesNotMatch(collapsed, /<select/);
   assert.equal(ruleCountText([rule]), '生效 1 / 1');
-  assert.match(collapsed, /placeholder="搜索"/);
+  assert.match(collapsed, /placeholder="搜索规则"/);
   assert.match(collapsed, new RegExp(`title="${find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
   assert.doesNotMatch(collapsed, />不是\(\[\^/);
   assert.doesNotMatch(collapsed, /完整表单|批量添加|新格式规则的处理方式/);
+
+  const moreMenu = renderRulesMoreMenu({ hasRules: true, hasUnsupported: false });
+  assert.ok(moreMenu.indexOf('data-action="new-group"') < moreMenu.indexOf('data-action="begin-rule-delete"'));
+  assert.ok(moreMenu.indexOf('data-action="begin-rule-delete"') < moreMenu.indexOf('data-action="import-rules"'));
+  assert.ok(moreMenu.indexOf('data-action="import-rules"') < moreMenu.indexOf('data-action="export-rules"'));
+  const legacyMoreMenu = renderRulesMoreMenu({ hasRules: true, hasUnsupported: true });
+  assert.match(legacyMoreMenu, /data-action="export-rules-raw"/);
 });
 
 test('rule deletion is a separate multi-select confirmation mode', () => {
@@ -74,7 +78,6 @@ test('group switch changes effective counts without changing rule switches', () 
   assert.match(html, /高 · 删除/);
   assert.match(html, /低 · 删除/);
   assert.match(html, /描写/);
-  assert.ok(html.indexOf('data-action="new-group"') < html.indexOf('data-action="begin-rule-delete"'), 'new group shares the top toolbar before the rule actions');
   assert.doesNotMatch(html, /tr-group-toolbar/);
   const collapsed = renderRulesView(rules, { search: '' }, 'review', {}, { ruleGroups: groups, collapsedRuleGroups: new Set(['style']) });
   assert.match(collapsed, /class="tr-group-chevron tr-chevron-closed"/);

@@ -14,6 +14,7 @@ export function renderSettingsPanel(ui) {
     legend: () => ui.legend(),
     slider: renderSlider,
     glyph,
+    showIncludeUser: Boolean(ui.capabilities?.includeUserMessages),
   }));
   ui.launcherTheme();
 }
@@ -150,6 +151,16 @@ export function handleSettingsHistoryChange(ui, el) {
   if (el.id === 'tr-palette') { ui.c.settings().palette = el.value; ui.theme(); ui.c.saveSettings(); return true; }
   if (el.id === 'tr-auto') { ui.c.settings().autoScan = el.checked; if (!el.checked) ui.autoDetection?.cancel(); ui.c.saveSettings(); return true; }
   if (el.id === 'tr-collapse-blank-lines') { ui.c.settings().collapseBlankLines = el.checked; ui.c.saveSettings(); return true; }
+  if (el.dataset?.includeUser) {
+    const key = el.dataset.includeUser;
+    if (!['single', 'batch', 'cleanup'].includes(key)) return false;
+    const s = ui.c.settings();
+    s.includeUserMessages ??= { single: false, batch: false, cleanup: false };
+    s.includeUserMessages[key] = el.checked;
+    ui.onPluginAvailabilityChange();
+    ui.c.saveSettings();
+    return true;
+  }
   if (el.id === 'tr-character-revision') {
     ui.c.settings().characterRevisionEnabled = el.checked;
     if (!el.checked) ui.resetCharacterSession();

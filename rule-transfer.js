@@ -16,7 +16,7 @@ export function createRuleSet(settings, now = new Date()) {
   const groupIds = new Set(groups.map(group => group.id));
   const rules = (settings?.rules ?? []).map(rule => structuredClone(validateRule(rule)));
   if (rules.some(rule => rule.groupId && !groupIds.has(rule.groupId))) throw new Error('有规则指向不存在的分组，请先调整所属分组。');
-  return {
+  const payload = {
     type: RULE_SET_TYPE,
     formatVersion: RULE_SET_FORMAT_VERSION,
     exportedAt: new Date(now).toISOString(),
@@ -24,6 +24,8 @@ export function createRuleSet(settings, now = new Date()) {
     groups,
     rules,
   };
+  if (settings?.ungroupedEnabled === false) payload.ungroupedEnabled = false;
+  return payload;
 }
 
 export function stringifyRuleSet(settings, now) {
@@ -42,6 +44,9 @@ export function parseRuleSet(text) {
   if (!Array.isArray(data.rules)) throw new Error('规则集缺少 rules 数组。');
   if (data.rules.length > 200) throw new Error('规则集最多包含 200 条规则。');
   if (data.formatVersion === 3 && !Array.isArray(data.groups)) throw new Error('规则集缺少 groups 数组。');
+  if (Object.hasOwn(data, 'ungroupedEnabled') && typeof data.ungroupedEnabled !== 'boolean') {
+    throw new Error('ungroupedEnabled 必须是布尔值。');
+  }
   const groups = normalizeRuleGroups(data.formatVersion === 3 ? data.groups : []);
   const groupIds = new Set(groups.map(group => group.id));
   const priorityMigration = legacyPriorityValues(data.rules);
@@ -55,7 +60,14 @@ export function parseRuleSet(text) {
     }
     catch (error) { throw new Error(`第 ${index + 1} 条规则无效：${error.message}`); }
   });
-  return { ruleExecution: execution(data.ruleExecution), groups, rules, priorityMigration, priorityMigrationRules };
+  return {
+    ruleExecution: execution(data.ruleExecution),
+    ...(Object.hasOwn(data, 'ungroupedEnabled') ? { ungroupedEnabled: data.ungroupedEnabled } : {}),
+    groups,
+    rules,
+    priorityMigration,
+    priorityMigrationRules,
+  };
 }
 
 export function applyRuleSet(existing, imported, mode, existingGroups = [], { forceReview = false } = {}) {
@@ -96,6 +108,7 @@ export function applyRuleSet(existing, imported, mode, existingGroups = [], { fo
     rules: [...base, ...added],
     groups,
     ruleExecution: !forceReview && mode === 'replace' ? imported.ruleExecution : null,
+    ungroupedEnabled: mode === 'replace' ? (imported.ungroupedEnabled !== false) : null,
     added: added.length,
     skipped,
   };

@@ -1,14 +1,64 @@
 // Pure past-floor batch selection, isolated scanning, and review indexing logic.
-import { ENGINE_VERSION, newId, normalizeScope, ready, scopeKey } from './engine.js';
+import { ENGINE_VERSION, newId, normalizeScope, ready, scopeKey, textRanges } from './engine.js';
 import { scanPrepared } from './scanner.js';
 import { effectiveRules } from './rule-groups.js';
 import { hasReviewedFingerprints, textKey } from './history-store.js';
-import { KEY, chatKey, clone, isReply, swipeId, rulesKey, messageVersionKey, hasConsistentSwipe } from './controller.js';
+import { KEY, chatKey, hasActiveChat, clone, messageRole, detectSwipeMode, isEligibleMessage, swipeId, rulesKey, messageVersionKey, hasConsistentSwipe } from './controller.js';
+
+const msgObjTokens = new WeakMap();
+let nextObjTokenSeq = 1;
+
+export function objectToken(msg) {
+  if (!msg || typeof msg !== 'object') return `obj:null:${nextObjTokenSeq++}`;
+  let tok = msgObjTokens.get(msg);
+  if (!tok) {
+    tok = `obj:${nextObjTokenSeq++}`;
+    msgObjTokens.set(msg, tok);
+  }
+  return tok;
+}
 
 const floorPreview = text => {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
   return flat.length > 26 ? `${flat.slice(0, 26)}…` : flat;
 };
+
+export function summarizeBody(text, scope) {
+  const source = String(text ?? '');
+  let result;
+  try {
+    result = textRanges(source, scope);
+  } catch {
+    return { preview: '标签异常', length: 0, status: 'tag-error' };
+  }
+  if (result.notice) {
+    return { preview: '未找到提取标签', length: 0, status: 'no-extract' };
+  }
+  // Join exact scannable slices directly (no synthetic newlines that inflate char counts or add phantom spaces around inline tags).
+  const joined = result.ranges.map(([a, b]) => source.slice(a, b)).join('');
+  const trimmed = joined.trim();
+  if (!trimmed) {
+    return { preview: '无可检测正文', length: 0, status: 'empty' };
+  }
+  return { preview: floorPreview(trimmed), length: trimmed.length, status: 'ok' };
+}
+
+export function formatFloorRangeLabel(allFloors, targetFloors) {
+  if (!targetFloors?.length) return '0#';
+  if (targetFloors.length === 1) return `${targetFloors[0].floorId}#`;
+  const indexByFloor = new Map((allFloors ?? []).map((f, idx) => [f.floorId, idx]));
+  const indices = [];
+  for (const floor of targetFloors) {
+    const idx = indexByFloor.get(floor.floorId);
+    if (idx === undefined) return `已选${targetFloors.length}层`;
+    indices.push(idx);
+  }
+  indices.sort((a, b) => a - b);
+  for (let i = 1; i < indices.length; i++) {
+    if (indices[i] !== indices[i - 1] + 1) return `已选${targetFloors.length}层`;
+  }
+  return `${allFloors[indices[0]].floorId}#-${allFloors[indices.at(-1)].floorId}#`;
+}
 
 export function summarizeScope(settings) {
   try {
@@ -24,26 +74,47 @@ export function summarizeScope(settings) {
   }
 }
 
-export function inspectBatchFloors(c) {
+export function inspectBatchFloors(c, { includeUser = Boolean(c.includeUserFor?.('batch')) } = {}) {
   const ctx = c.context();
   const settings = c.settings();
   const key = chatKey(ctx);
   const rKey = rulesKey(settings);
+  let scope = null;
   let sKey = '';
-  try { sKey = scopeKey(normalizeScope(settings)); } catch { sKey = ''; }
+  try {
+    scope = normalizeScope(settings);
+    sKey = scopeKey(scope);
+  } catch {
+    scope = null;
+    sKey = '';
+  }
+  if (!hasActiveChat(ctx)) {
+    return { chatKey: key, rulesKey: rKey, scopeKey: sKey, includeUser: Boolean(includeUser), floors: [] };
+  }
   const history = c.history();
   const floors = [];
   const chat = ctx.chat ?? [];
 
+  // Detect duplicate UIDs across the entire chat before building selectable keys.
+  const uidCounts = new Map();
+  for (let i = 0; i < chat.length; i++) {
+    const uid = chat[i]?.extra?.[KEY]?.id;
+    if (uid) uidCounts.set(uid, (uidCounts.get(uid) ?? 0) + 1);
+  }
+
   for (let i = 0; i < chat.length; i++) {
     const msg = chat[i];
-    if (!isReply(msg)) continue;
+    if (!isEligibleMessage(msg, { includeUser })) continue;
+    const role = messageRole(msg);
+    const sMode = detectSwipeMode(msg);
     const sid = swipeId(msg);
     const vKey = messageVersionKey(msg, sid);
     const uid = msg.extra?.[KEY]?.id ?? null;
-    const token = uid ? `uid:${uid}` : `ref:${i}`;
+    const uidConflict = Boolean(uid && (uidCounts.get(uid) ?? 0) > 1);
+    const objKey = objectToken(msg);
+    const token = uid && !uidConflict ? `uid:${uid}` : objKey;
     let reviewed = false;
-    if (uid && sKey) {
+    if (uid && !uidConflict && sKey) {
       const latest = history.findLast(item => item.messageUid === uid && item.versionKey === vKey);
       if (latest) {
         if (hasReviewedFingerprints(latest) && latest.engineVersion === ENGINE_VERSION && latest.reviewedRulesKey === rKey && latest.reviewedScopeKey === sKey && latest.expectedKey === textKey(msg.mes)) {
@@ -53,75 +124,159 @@ export function inspectBatchFloors(c) {
         }
       }
     }
+    const summary = role === 'user'
+      ? { preview: floorPreview(msg.mes), length: msg.mes.trim().length }
+      : (scope ? summarizeBody(msg.mes, scope) : { preview: '检测范围待检查', length: 0 });
     floors.push({
       key: token,
+      objKey,
       message: msg,
       messageUid: uid,
+      uidConflict,
+      role,
+      swipeMode: sMode,
       floorId: i,
       swipeId: sid,
       versionKey: vKey,
       text: msg.mes,
-      preview: floorPreview(msg.mes),
-      length: msg.mes.length,
-      isGreeting: i === 0,
+      preview: summary.preview,
+      length: summary.length,
+      isGreeting: i === 0 && role === 'assistant',
       reviewed,
     });
   }
-  return { chatKey: key, rulesKey: rKey, scopeKey: sKey, floors };
+  return { chatKey: key, rulesKey: rKey, scopeKey: sKey, includeUser: Boolean(includeUser), floors };
+}
+
+function syncDerivedSelection(snapshot, selection) {
+  selection.baseSelectedKeys ??= new Set();
+  selection.manualIncludeKeys ??= new Set();
+  selection.selectedKeys ??= new Set();
+  selection.selectedKeys.clear();
+  for (const floor of snapshot?.floors ?? []) {
+    if (floor.uidConflict) continue;
+    if (!selection.skipReviewed) {
+      if (selection.baseSelectedKeys.has(floor.key)) selection.selectedKeys.add(floor.key);
+    } else if ((selection.baseSelectedKeys.has(floor.key) && !floor.reviewed) || selection.manualIncludeKeys.has(floor.key)) {
+      selection.selectedKeys.add(floor.key);
+    }
+  }
 }
 
 export function createInitialBatchSelection(snapshot) {
-  const selectedKeys = new Set();
-  const nonGreeting = (snapshot?.floors ?? []).filter(f => !f.isGreeting);
-  for (const floor of nonGreeting.slice(-10)) selectedKeys.add(floor.key);
-  return {
-    selectedKeys,
+  const baseSelectedKeys = new Set();
+  const nonGreeting = (snapshot?.floors ?? []).filter(f => !f.isGreeting && !f.uidConflict);
+  for (const floor of nonGreeting.slice(-10)) baseSelectedKeys.add(floor.key);
+  const selection = {
+    baseSelectedKeys,
+    manualIncludeKeys: new Set(),
+    selectedKeys: new Set(),
+    recentCount: 10,
     skipReviewed: false,
     rangeFrom: '',
     rangeTo: '',
   };
+  syncDerivedSelection(snapshot, selection);
+  return selection;
 }
 
 export function reconcileBatchSelection(snapshot, previous) {
   if (!previous) return createInitialBatchSelection(snapshot);
-  const selectedKeys = new Set();
+  const prevBase = previous.baseSelectedKeys ?? previous.selectedKeys ?? new Set();
+  const prevManual = previous.manualIncludeKeys ?? new Set();
+  const prevObjHadUid = new Map();
+  if (Array.isArray(previous.prevFloors)) {
+    for (const pf of previous.prevFloors) {
+      if (pf?.objKey) prevObjHadUid.set(pf.objKey, Boolean(pf.messageUid));
+    }
+  }
+  const baseSelectedKeys = new Set();
+  const manualIncludeKeys = new Set();
+  const matchesPrev = (prevSet, floor) => {
+    if (floor.uidConflict) return false;
+    if (floor.messageUid) {
+      if (prevSet.has(floor.key)) return true;
+      // Allow identity migration ONLY when the exact same object previously had NO UID and just acquired one.
+      if (prevObjHadUid.get(floor.objKey) === false && prevSet.has(floor.objKey)) return true;
+      return false;
+    }
+    return prevSet.has(floor.objKey);
+  };
   for (const floor of snapshot?.floors ?? []) {
-    if (previous.selectedKeys?.has(floor.key)) selectedKeys.add(floor.key);
-    else if (!floor.messageUid && previous.selectedRefs?.has(floor.message)) selectedKeys.add(floor.key);
+    if (matchesPrev(prevBase, floor)) baseSelectedKeys.add(floor.key);
+    if (matchesPrev(prevManual, floor)) manualIncludeKeys.add(floor.key);
   }
   const next = {
-    selectedKeys,
+    baseSelectedKeys,
+    manualIncludeKeys,
+    selectedKeys: new Set(),
+    recentCount: Number.isInteger(previous.recentCount) && previous.recentCount >= 1 ? previous.recentCount : 10,
     skipReviewed: Boolean(previous.skipReviewed),
     rangeFrom: previous.rangeFrom ?? '',
     rangeTo: previous.rangeTo ?? '',
   };
-  if (next.skipReviewed) {
-    for (const floor of snapshot?.floors ?? []) {
-      if (floor.reviewed) next.selectedKeys.delete(floor.key);
-    }
-  }
+  syncDerivedSelection(snapshot, next);
   return next;
 }
 
 export function rememberSelectionRefs(snapshot, selection) {
-  const refs = new Set();
+  // Retained as a thin helper for callers; WeakMap objKey now tracks identity without positional ref:i keys.
+  const prevFloors = (snapshot?.floors ?? []).map(f => ({ objKey: f.objKey, messageUid: f.messageUid }));
+  const baseRefs = new Set();
+  const manualRefs = new Set();
   for (const floor of snapshot?.floors ?? []) {
-    if (selection?.selectedKeys?.has(floor.key)) refs.add(floor.message);
+    if (selection?.baseSelectedKeys?.has(floor.key)) baseRefs.add(floor.message);
+    if (selection?.manualIncludeKeys?.has(floor.key)) manualRefs.add(floor.message);
   }
-  return refs;
+  return { prevFloors, baseRefs, manualRefs };
+}
+
+export function applyBatchRecent(snapshot, selection, countRaw) {
+  if (!snapshot || !selection) return;
+  const str = String(countRaw ?? '').trim();
+  if (!/^\d+$/.test(str)) throw new Error('请输入大于 0 的整数层数。');
+  const count = Number(str);
+  if (!Number.isSafeInteger(count) || count < 1) throw new Error('请输入大于 0 的整数层数。');
+  selection.recentCount = count;
+  selection.baseSelectedKeys ??= new Set();
+  selection.manualIncludeKeys ??= new Set();
+  selection.baseSelectedKeys.clear();
+  selection.manualIncludeKeys.clear();
+  const nonGreeting = (snapshot.floors ?? []).filter(f => !f.isGreeting && !f.uidConflict);
+  for (const floor of nonGreeting.slice(-count)) selection.baseSelectedKeys.add(floor.key);
+  syncDerivedSelection(snapshot, selection);
 }
 
 export function applyBatchPreset(snapshot, selection, preset) {
   if (!snapshot || !selection) return;
-  selection.selectedKeys.clear();
-  if (preset === 'clear') return;
-  const eligible = snapshot.floors.filter(f => !f.isGreeting && (!selection.skipReviewed || !f.reviewed));
-  const picked = preset === 'last5' ? eligible.slice(-5)
-    : preset === 'last10' ? eligible.slice(-10)
-      : preset === 'last20' ? eligible.slice(-20)
-        : preset === 'all' ? eligible
-          : [];
-  for (const floor of picked) selection.selectedKeys.add(floor.key);
+  if (preset === 'last5') { applyBatchRecent(snapshot, selection, 5); return; }
+  if (preset === 'last10') { applyBatchRecent(snapshot, selection, 10); return; }
+  if (preset === 'last20') { applyBatchRecent(snapshot, selection, 20); return; }
+  selection.baseSelectedKeys ??= new Set();
+  selection.manualIncludeKeys ??= new Set();
+  selection.baseSelectedKeys.clear();
+  selection.manualIncludeKeys.clear();
+  if (preset === 'all') {
+    for (const floor of snapshot.floors ?? []) {
+      if (!floor.isGreeting && !floor.uidConflict) selection.baseSelectedKeys.add(floor.key);
+    }
+  }
+  syncDerivedSelection(snapshot, selection);
+}
+
+export function toggleBatchAll(snapshot, selection, checked) {
+  applyBatchPreset(snapshot, selection, checked ? 'all' : 'clear');
+}
+
+export function batchAllCheckState(snapshot, selection) {
+  const floors = snapshot?.floors ?? [];
+  const eligible = floors.filter(f => !f.isGreeting && !f.uidConflict && (!selection?.skipReviewed || !f.reviewed));
+  const selectedEligible = eligible.filter(f => selection?.selectedKeys?.has(f.key)).length;
+  const totalSelected = selection?.selectedKeys?.size ?? 0;
+  const checked = eligible.length > 0 && selectedEligible === eligible.length;
+  const indeterminate = !checked && totalSelected > 0;
+  const disabled = eligible.length === 0 && totalSelected === 0;
+  return { checked, indeterminate, disabled };
 }
 
 export function applyBatchRange(snapshot, selection, fromRaw, toRaw) {
@@ -134,28 +289,46 @@ export function applyBatchRange(snapshot, selection, fromRaw, toRaw) {
   if (from > to) throw new Error('起始楼层不能大于结束楼层。');
   selection.rangeFrom = fromStr;
   selection.rangeTo = toStr;
-  selection.selectedKeys.clear();
-  let matched = 0;
+  selection.baseSelectedKeys ??= new Set();
+  selection.manualIncludeKeys ??= new Set();
+  selection.baseSelectedKeys.clear();
+  selection.manualIncludeKeys.clear();
   for (const floor of snapshot?.floors ?? []) {
+    if (floor.uidConflict) continue;
     if (floor.floorId < from || floor.floorId > to) continue;
-    if (selection.skipReviewed && floor.reviewed) continue;
-    selection.selectedKeys.add(floor.key);
-    matched++;
+    selection.baseSelectedKeys.add(floor.key);
   }
-  return matched;
+  syncDerivedSelection(snapshot, selection);
+  return selection.selectedKeys.size;
 }
 
 export function toggleBatchSkipReviewed(snapshot, selection, checked) {
   selection.skipReviewed = Boolean(checked);
-  if (selection.skipReviewed) {
-    for (const floor of snapshot?.floors ?? []) {
-      if (floor.reviewed) selection.selectedKeys.delete(floor.key);
-    }
-  }
+  selection.manualIncludeKeys ??= new Set();
+  selection.manualIncludeKeys.clear();
+  syncDerivedSelection(snapshot, selection);
 }
 
-export function toggleBatchFloor(selection, key, checked) {
-  if (checked) selection.selectedKeys.add(key);
+export function toggleBatchFloor(snapshotOrSelection, selectionOrKey, keyOrChecked, maybeChecked) {
+  const hasSnapshot = typeof keyOrChecked === 'string';
+  const snapshot = hasSnapshot ? snapshotOrSelection : null;
+  const selection = hasSnapshot ? selectionOrKey : snapshotOrSelection;
+  const key = hasSnapshot ? keyOrChecked : selectionOrKey;
+  const checked = Boolean(hasSnapshot ? maybeChecked : keyOrChecked);
+  if (!selection) return;
+  selection.baseSelectedKeys ??= new Set();
+  selection.manualIncludeKeys ??= new Set();
+  selection.selectedKeys ??= new Set();
+  if (checked) {
+    selection.baseSelectedKeys.add(key);
+    const floor = snapshot?.floors?.find(f => f.key === key);
+    if (selection.skipReviewed && floor?.reviewed) selection.manualIncludeKeys.add(key);
+  } else {
+    selection.baseSelectedKeys.delete(key);
+    selection.manualIncludeKeys.delete(key);
+  }
+  if (snapshot) syncDerivedSelection(snapshot, selection);
+  else if (checked) selection.selectedKeys.add(key);
   else selection.selectedKeys.delete(key);
 }
 
@@ -177,6 +350,7 @@ export function batchEditable(c, scan) {
   const settings = c.settings();
   if (scan.chatKey !== chatKey(ctx)) return false;
   if (settings.enabled === false) return false;
+  if (Boolean(scan.includeUser) !== Boolean(c.includeUserFor?.('batch'))) return false;
   try {
     return scan.engineVersion === ENGINE_VERSION &&
       scan.rulesKey === rulesKey(settings) &&
@@ -192,6 +366,8 @@ export async function scanBatchFloors(c, snapshot, selection, { signal, onProgre
   if (settings.enabled === false) throw new Error('插件已停用，请先在设置中启用。');
   const startChatKey = chatKey(ctx);
   if (snapshot.chatKey !== startChatKey) throw new Error('聊天已切换，请重新选择楼层。');
+  const includeUser = Boolean(snapshot.includeUser);
+  if (includeUser !== Boolean(c.includeUserFor?.('batch'))) throw new Error('用户消息设置已变化，请刷新楼层列表。');
   const rules = clone(effectiveRules(settings.rules, settings.ruleGroups, settings.ungroupedEnabled !== false));
   if (!rules.length) throw new Error('当前没有生效的正文规则。');
   const scope = normalizeScope(settings);
@@ -202,19 +378,26 @@ export async function scanBatchFloors(c, snapshot, selection, { signal, onProgre
 
   // Freeze per-floor snapshots up front (zero mutation to chat/history/UID).
   const frozen = selected.map(item => {
+    if (item.uidConflict) throw new Error(`${item.floorId}# 存在重复消息 ID，请先核对聊天数据。`);
     const idx = ctx.chat.indexOf(item.message);
-    if (idx < 0 || !isReply(item.message)) throw new Error(`${item.floorId}# 已不存在或不可检测，请刷新楼层列表。`);
+    const expectedRole = item.role ?? messageRole(item.message);
+    if (idx < 0 || !isEligibleMessage(item.message, { includeUser }) || messageRole(item.message) !== expectedRole) {
+      throw new Error(`${item.floorId}# 已不存在或不可检测，请刷新楼层列表。`);
+    }
     const sid = swipeId(item.message);
     if (!hasConsistentSwipe(item.message, sid, item.message.mes)) throw new Error(`${idx}# 正文与回复版本不一致，请核对后再检测。`);
+    const sMode = detectSwipeMode(item.message);
     return {
       key: item.key,
       message: item.message,
-      target: { chatKey: startChatKey, message: item.message, messageUid: item.message.extra?.[KEY]?.id ?? null },
+      role: expectedRole,
+      swipeMode: sMode,
+      target: { chatKey: startChatKey, message: item.message, messageUid: item.message.extra?.[KEY]?.id ?? null, role: expectedRole },
       floorId: idx,
       swipeId: sid,
       versionKey: messageVersionKey(item.message, sid),
       text: item.message.mes,
-      preview: floorPreview(item.message.mes),
+      preview: expectedRole === 'user' ? floorPreview(item.message.mes) : summarizeBody(item.message.mes, scope).preview,
     };
   });
 
@@ -228,15 +411,16 @@ export async function scanBatchFloors(c, snapshot, selection, { signal, onProgre
     if (signal?.aborted) return null;
     const nowCtx = c.context();
     const nowSettings = c.settings();
-    if (chatKey(nowCtx) !== startChatKey || nowSettings.enabled === false || rulesKey(nowSettings) !== rKey || scopeKey(normalizeScope(nowSettings)) !== sKey) {
+    if (chatKey(nowCtx) !== startChatKey || nowSettings.enabled === false || rulesKey(nowSettings) !== rKey || scopeKey(normalizeScope(nowSettings)) !== sKey || Boolean(c.includeUserFor?.('batch')) !== includeUser) {
       throw new Error('扫描期间聊天、规则或检测范围已变化，已中止本次扫描。');
     }
     const item = frozen[i];
     onProgress({ index: i + 1, total: frozen.length, floorId: item.floorId });
     let round;
     try {
+      const scanScope = item.role === 'user' ? { extractTags: [], excludeTags: [], excludeRanges: [] } : scope;
       round = await scanPrepared(item.text, rules, {
-        scope,
+        scope: scanScope,
         context: nowCtx,
         executionDefault: 'review',
         groups: nowSettings.ruleGroups,
@@ -255,8 +439,10 @@ export async function scanBatchFloors(c, snapshot, selection, { signal, onProgre
       round.reviewIds.push(group.reviewId);
     }
     const section = {
-      id: `floor:${item.target.messageUid ?? `idx-${item.floorId}-${i}`}`,
+      id: `floor:${item.target.messageUid ?? `obj-${i}-${item.floorId}`}`,
       key: item.key,
+      role: item.role,
+      swipeMode: item.swipeMode,
       floorId: item.floorId,
       preview: item.preview,
       message: item.message,
@@ -276,17 +462,20 @@ export async function scanBatchFloors(c, snapshot, selection, { signal, onProgre
   // Final consistency check before returning results.
   const endCtx = c.context();
   const endSettings = c.settings();
-  if (chatKey(endCtx) !== startChatKey || endSettings.enabled === false || rulesKey(endSettings) !== rKey || scopeKey(normalizeScope(endSettings)) !== sKey) {
+  if (chatKey(endCtx) !== startChatKey || endSettings.enabled === false || rulesKey(endSettings) !== rKey || scopeKey(normalizeScope(endSettings)) !== sKey || Boolean(c.includeUserFor?.('batch')) !== includeUser) {
     throw new Error('扫描期间聊天、规则或检测范围已变化，已中止本次扫描。');
   }
 
   return {
     id: newId(),
     chatKey: startChatKey,
+    includeUser,
     engineVersion: ENGINE_VERSION,
     rulesKey: rKey,
     scopeKey: sKey,
     scannedCount: frozen.length,
+    scannedFloors: frozen.map(item => ({ key: item.key, floorId: item.floorId, role: item.role })),
+    rangeLabel: formatFloorRangeLabel(snapshot.floors, frozen),
     matchedCount: sections.length,
     noticeCount,
     count: totalCount,

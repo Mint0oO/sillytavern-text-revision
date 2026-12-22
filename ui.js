@@ -1,7 +1,9 @@
 // Main revision dialog shell, panel lifecycle, theming, popovers, and thin event routing.
 import { processed, hasUnappliedManualEdits } from './engine.js';
-import { isDetectionCancelled, chatKey, messageVersionKey, swipeId, KEY, isReply } from './controller.js';
-import { ruleCountText, characterRuleCountText } from './rules-view.js';
+import { isDetectionCancelled, chatKey, hasActiveChat, messageVersionKey, swipeId, KEY, isReply, messageRole } from './controller.js';
+import { isLegacyRule } from './rule-editor.js';
+import { ruleCountText, characterRuleCountText, renderRulesMoreMenu, renderBodyPresetMenu } from './rules-view.js';
+import { listBodyPresets } from './body-presets.js';
 import { button, icon, dismissActions, createSubmodal, renderChangeLog } from './ui-primitives.js';
 import { createLauncher, syncLauncherTheme, syncLauncherBadge } from './ui-launcher.js';
 import { DRAFT_STORAGE_KEY, loadReviewDrafts, saveReviewDrafts, matchDraftForRound, storeEditDraft } from './ui-drafts.js';
@@ -28,20 +30,32 @@ import {
 } from './ui-settings-history.js';
 import {
   createEmptyBatchSession, resetBatchSession, hasUnappliedBatchEdits, loadBatchSnapshot,
-  renderBatchPanel, finalizeBatchCommit, handleBatchClick, handleBatchInput, handleBatchChange,
+  renderBatchPanel, finalizeBatchCommit, handleBatchClick, handleBatchInput, handleBatchChange, handleBatchKeydown,
 } from './ui-batch-panel.js';
+import {
+  createEmptyCleanupSession, resetCleanupSession, loadCleanupSnapshot,
+  renderCleanupPanel, renderCleanupNoticeBanner, handleCleanupClick, handleCleanupInput, handleCleanupChange, handleCleanupKeydown,
+} from './ui-cleanup-panel.js';
 
 export { renderChangeLog };
 
 export class RevisionUI {
-  constructor(controller, { floorSwitcher = false, batchReview = false } = {}) {
+  constructor(controller, { floorSwitcher = false, batchReview = false, cleanup = false, includeUserMessages = false, bodyPresets = false } = {}) {
     this.c = controller;
-    this.capabilities = { floorSwitcher: Boolean(floorSwitcher), batchReview: Boolean(batchReview) };
+    this.capabilities = {
+      floorSwitcher: Boolean(floorSwitcher),
+      batchReview: Boolean(batchReview),
+      cleanup: Boolean(cleanup),
+      includeUserMessages: Boolean(includeUserMessages),
+      bodyPresets: Boolean(bodyPresets),
+    };
     this.reviewMode = 'single';
     this.openMenu = null;
     this.scrollPositions = new Map();
     this.activeScrollKey = 'review:single';
     this.batchSession = createEmptyBatchSession();
+    this.cleanupSession = createEmptyCleanupSession();
+    this.cleanupNotice = null;
     this.batchSelectionMap = null;
     this.screen = 'review';
     this.edit = null;
@@ -145,10 +159,20 @@ export class RevisionUI {
     this.dialog.addEventListener('change', e => this.run(() => this.change(e)));
     this.dialog.addEventListener('submit', e => { e.preventDefault(); this.run(() => this.submit(e)); });
     this.dialog.addEventListener('keydown', e => {
-      if (e.key !== 'Escape' || !this.openMenu) return;
-      e.preventDefault();
-      e.stopPropagation();
-      this.closePopoverMenu(true);
+      if (this.openMenu) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closePopoverMenu(true);
+          return;
+        }
+        if (this.openMenu.kind === 'floor' && this.handleFloorWheelKeydown(e)) return;
+      }
+      if (this.screen === 'review' && this.reviewMode === 'batch' && this.capabilities?.batchReview) {
+        this.run(() => { handleBatchKeydown(this, e); });
+      } else if (this.screen === 'review' && this.reviewMode === 'cleanup' && this.capabilities?.cleanup) {
+        this.run(() => { handleCleanupKeydown(this, e); });
+      }
     });
     this.dialog.addEventListener('cancel', e => {
       if (this.openMenu) { e.preventDefault(); this.closePopoverMenu(true); return; }
@@ -183,6 +207,8 @@ export class RevisionUI {
       this.badge();
       if (event?.type === 'detection' && this.panelRound()?.id !== event.round.id) return;
       if (this.edit && this.edit.roundId !== this.panelRound()?.id) this.edit = null;
+      if (this.batchSession) this.batchSession.snapshotDirty = true;
+      if (this.cleanupSession) this.cleanupSession.snapshotDirty = true;
       if (this.dialog.open && !['extract', 'exclude'].includes(this.screen) && !(['rules', 'character-rules'].includes(this.screen) && this.ruleId !== null) && !(this.screen === 'character' && this.characterEdit) && !(this.screen === 'review' && this.reviewMode === 'batch' && this.batchSession?.phase === 'detecting')) this.render();
     };
 
@@ -266,8 +292,29 @@ export class RevisionUI {
   }
 
   hasProtectedFloorEdits(message) {
+    return this.getPendingEditsForTarget(message).hasAny;
+  }
+
+  getPendingEditsForTarget(message) {
     const st = this.findPendingEditsForMessage(message);
-    return st.hasDraft || st.hasManual;
+    let hasBatchDraft = false;
+    let hasBatchManual = false;
+    const bs = this.batchSession;
+    if (bs?.scan && message) {
+      const uid = message.extra?.[KEY]?.id ?? null;
+      for (const section of bs.scan.sections ?? []) {
+        const matches = (uid && section.target?.messageUid === uid) || section.message === message;
+        if (!matches) continue;
+        if (bs.edit?.sectionId === section.id) hasBatchDraft = true;
+        if (hasUnappliedManualEdits(section.groups)) hasBatchManual = true;
+      }
+    }
+    return {
+      ...st,
+      hasBatchDraft,
+      hasBatchManual,
+      hasAny: Boolean(st.hasDraft || st.hasManual || hasBatchDraft || hasBatchManual),
+    };
   }
 
   hasUnappliedBatchEdits() {
@@ -277,12 +324,28 @@ export class RevisionUI {
   handlePluginDisabled() {
     this.closePopoverMenu(false);
     resetBatchSession(this);
+    resetCleanupSession(this);
     this.reviewMode = 'single';
+  }
+
+  renderCleanupNotice() {
+    return this.capabilities?.cleanup ? renderCleanupNoticeBanner(this) : '';
   }
 
   onBatchPendingConfirmed(result) {
     if (result?.status === 'saved' && result?.kind === 'batch') {
       finalizeBatchCommit(this, result);
+    } else if (result?.status === 'saved' && result?.kind === 'cleanup') {
+      if (this.cleanupSession) {
+        this.cleanupSession.scan = null;
+        this.cleanupSession.phase = 'setup';
+        this.cleanupSession.snapshotDirty = true;
+      }
+      if (!result.plan?.undo && result.plan?.cleanupSummary) {
+        this.cleanupNotice = { floorCount: result.plan.cleanupSummary.floorCount, blockCount: result.plan.cleanupSummary.blockCount };
+      } else {
+        this.cleanupNotice = null;
+      }
     }
   }
 
@@ -293,6 +356,12 @@ export class RevisionUI {
       this.batchSession.edit = null;
       this.batchSession.phase = 'setup';
     }
+    if (this.cleanupSession) {
+      this.cleanupSession.scan = null;
+      this.cleanupSession.phase = 'setup';
+      this.cleanupSession.snapshotDirty = true;
+    }
+    this.cleanupNotice = null;
     this.panelRoundId = null;
   }
 
@@ -305,7 +374,8 @@ export class RevisionUI {
     const allowEmpty = round?.expected === '' && Boolean(round?.undo);
     const messageId = this.c.locateRound(round, { allowEmpty });
     if (messageId < 0) throw new Error('检测结果对应的楼层已不存在。');
-    return this.c.captureTarget(messageId, { allowUndoable: allowEmpty });
+    const includeUser = round?.role === 'user' || Boolean(this.c.includeUserFor?.('single'));
+    return this.c.captureTarget(messageId, { allowUndoable: allowEmpty, includeUser });
   }
   endPanelSession() {
     this.panelEpoch++;
@@ -318,6 +388,7 @@ export class RevisionUI {
     this.reviewMode = 'single';
     this.closePopoverMenu(false);
     resetBatchSession(this);
+    resetCleanupSession(this);
     this.resetCharacterSession();
   }
   resetChat() {
@@ -337,6 +408,9 @@ export class RevisionUI {
       if (this.reviewMode === 'batch' && this.capabilities?.batchReview) {
         return this.batchSession?.phase === 'review' ? 'review:batch-review' : 'review:batch-setup';
       }
+      if (this.reviewMode === 'cleanup' && this.capabilities?.cleanup) {
+        return this.cleanupSession?.phase === 'preview' ? 'review:cleanup-preview' : 'review:cleanup-setup';
+      }
       return 'review:single';
     }
     return this.screen;
@@ -344,15 +418,57 @@ export class RevisionUI {
 
   closePopoverMenu(returnFocus = false) {
     const prev = this.openMenu;
+    if (prev?.settleTimer) clearTimeout(prev.settleTimer);
     this.openMenu = null;
     const layer = this.dialog?.querySelector?.('.tr-popover-layer');
     if (layer) layer.innerHTML = '';
-    this.dialog?.querySelectorAll?.('.tr-floor-trigger, .tr-mode-trigger').forEach(btn => {
+    this.dialog?.querySelectorAll?.('.tr-floor-trigger, .tr-mode-trigger, .tr-rules-more-trigger, .tr-preset-trigger').forEach(btn => {
       btn.setAttribute('aria-expanded', 'false');
     });
     if (returnFocus && prev?.selector) {
       this.dialog?.querySelector?.(prev.selector)?.focus?.({ preventScroll: true });
     }
+  }
+
+  syncFloorWheelState(wheel, activeIdx) {
+    if (!wheel) return;
+    wheel.querySelectorAll('.tr-wheel-item').forEach(item => {
+      const idx = Number(item.dataset.wheelIndex);
+      const dist = Math.abs(idx - activeIdx);
+      item.dataset.wheelDist = String(Math.min(3, dist));
+      item.setAttribute('aria-selected', String(idx === activeIdx));
+    });
+  }
+
+  handleFloorWheelKeydown(e) {
+    const menu = this.openMenu;
+    if (!menu || menu.kind !== 'floor' || !menu.floors?.length) return false;
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      e.stopPropagation();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      const nextIdx = Math.max(0, Math.min(menu.floors.length - 1, (menu.activeIdx ?? 0) + step));
+      menu.activeIdx = nextIdx;
+      menu.pendingFloorId = menu.floors[nextIdx];
+      const wheel = this.dialog.querySelector('.tr-floor-wheel');
+      if (wheel) {
+        wheel.scrollTop = nextIdx * menu.rowHeight;
+        this.syncFloorWheelState(wheel, nextIdx);
+      }
+      return true;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      const nextFloor = menu.pendingFloorId;
+      const activeFloor = menu.activeFloor;
+      this.closePopoverMenu(false);
+      if (nextFloor !== activeFloor && nextFloor >= 0) {
+        this.run(() => this.switchReviewFloor(nextFloor));
+      }
+      return true;
+    }
+    return false;
   }
 
   openPopoverMenu(kind, trigger) {
@@ -370,41 +486,121 @@ export class RevisionUI {
     const shell = this.dialog.querySelector('.tr-shell');
     if (!layer || !shell) return;
 
-    let html = '';
-    let selector = '';
+    const shield = '<div class="tr-popover-shield" data-popover-shield></div>';
     if (kind === 'floor') {
-      selector = '.tr-floor-trigger';
       const chat = this.c.context()?.chat ?? [];
+      const includeUser = Boolean(this.c.includeUserFor?.('single'));
       const activeFloor = this.panelRound() ? this.c.locateRound(this.panelRound(), { allowEmpty: true }) : (this.targetFloor() ?? -1);
-      const items = [];
+      const floors = [];
       for (let i = 0; i < chat.length; i++) {
         const msg = chat[i];
-        const ok = this.c.isInspectableReply ? this.c.isInspectableReply(msg) : isReply(msg);
-        if (!ok) continue;
-        const current = i === activeFloor;
-        items.push(`<button type="button" role="option" class="tr-popover-item" data-action="switch-floor" data-floor-id="${i}" aria-selected="${current}">${i}#</button>`);
+        const ok = this.c.isInspectableMessage
+          ? this.c.isInspectableMessage(msg, { mode: 'single', includeUser })
+          : (this.c.isInspectableReply ? this.c.isInspectableReply(msg) : isReply(msg));
+        if (ok) floors.push({ id: i, role: messageRole(msg) });
       }
-      if (!items.length) return;
-      html = `<div class="tr-inline-menu tr-floor-menu" role="listbox" aria-label="选择楼层">${items.join('')}</div>`;
-    } else if (kind === 'mode') {
+      if (!floors.length) return;
+      let activeIdx = floors.findIndex(f => f.id === activeFloor);
+      if (activeIdx < 0) activeIdx = floors.length - 1;
+      const rowHeight = 30;
+      const shellRect = shell.getBoundingClientRect();
+      const trigRect = trigger.getBoundingClientRect();
+      const shellH = shellRect.height || 500;
+      const shellW = shellRect.width || 360;
+      const compact = shellH < 164;
+      const topPad = compact ? 30 : 45;
+      const botPad = compact ? 60 : 75;
+      const visibleHeight = topPad + rowHeight + botPad;
+      const centerOffset = topPad + rowHeight / 2;
+      const trigCenterY = (trigRect.top + trigRect.bottom) / 2 - shellRect.top;
+      const trigCenterX = (trigRect.left + trigRect.right) / 2 - shellRect.left;
+      const top = Math.max(4, Math.min(Math.round(trigCenterY - centerOffset), Math.max(4, Math.floor(shellH - visibleHeight - 4))));
+      const left = Math.max(4, Math.min(Math.round(trigCenterX - 34), Math.max(4, Math.floor(shellW - 72))));
+      const items = floors.map((f, idx) => `<button type="button" role="option" class="tr-wheel-item" data-action="wheel-floor" data-wheel-floor="${f.id}" data-wheel-index="${idx}" data-wheel-dist="${Math.min(3, Math.abs(idx - activeIdx))}"${f.role === 'user' ? ' data-role="user"' : ''} aria-selected="${idx === activeIdx}">${f.id}#</button>`).join('');
+      layer.innerHTML = `${shield}<div class="tr-floor-wheel-wrap" style="top:${top}px;left:${left}px;--tr-wheel-h:${visibleHeight}px;--tr-wheel-top-pad:${topPad}px;--tr-wheel-bot-pad:${botPad}px;--tr-wheel-center:${topPad}px"><div class="tr-floor-wheel" role="listbox" aria-label="选择楼层" tabindex="0"><div class="tr-wheel-spacer-top" aria-hidden="true"></div>${items}<div class="tr-wheel-spacer-bottom" aria-hidden="true"></div></div></div>`;
+      const wheel = layer.querySelector('.tr-floor-wheel');
+      const floorIds = floors.map(f => f.id);
+      const menuState = {
+        kind: 'floor',
+        selector: '.tr-floor-trigger',
+        floors: floorIds,
+        rowHeight,
+        activeFloor: floorIds[activeIdx],
+        activeIdx,
+        pendingFloorId: floorIds[activeIdx],
+        isScrolling: false,
+        settleTimer: null,
+      };
+      this.openMenu = menuState;
+      trigger.setAttribute('aria-expanded', 'true');
+      if (wheel) {
+        wheel.scrollTop = activeIdx * rowHeight;
+        this.syncFloorWheelState(wheel, activeIdx);
+        wheel.addEventListener('scroll', () => {
+          if (this.openMenu !== menuState) return;
+          const idx = Math.max(0, Math.min(floorIds.length - 1, Math.round(wheel.scrollTop / rowHeight)));
+          menuState.activeIdx = idx;
+          menuState.pendingFloorId = floorIds[idx];
+          this.syncFloorWheelState(wheel, idx);
+          menuState.isScrolling = true;
+          if (menuState.settleTimer) clearTimeout(menuState.settleTimer);
+          menuState.settleTimer = setTimeout(() => {
+            if (this.openMenu === menuState) menuState.isScrolling = false;
+          }, 120);
+        });
+        wheel.addEventListener('scrollend', () => {
+          if (this.openMenu !== menuState) return;
+          if (menuState.settleTimer) clearTimeout(menuState.settleTimer);
+          menuState.isScrolling = false;
+        });
+      }
+      return;
+    }
+
+    let html = '';
+    let selector = '';
+    if (kind === 'mode') {
       selector = '.tr-mode-trigger';
-      const isBatch = this.reviewMode === 'batch';
-      html = `<div class="tr-inline-menu tr-mode-menu" role="menu" aria-label="切换审阅模式">
-        <button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="single" aria-pressed="${!isBatch}">当前楼层</button>
-        <button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="batch" aria-pressed="${isBatch}">批量审查</button>
-      </div>`;
+      const cur = this.reviewMode;
+      const items = [];
+      items.push(`<button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="single" aria-pressed="${cur === 'single'}"><span class="tr-menu-check" aria-hidden="true">${cur === 'single' ? '✓' : ''}</span><span>当前楼层</span></button>`);
+      if (this.capabilities?.batchReview) {
+        items.push(`<button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="batch" aria-pressed="${cur === 'batch'}"><span class="tr-menu-check" aria-hidden="true">${cur === 'batch' ? '✓' : ''}</span><span>批量审查</span></button>`);
+      }
+      if (this.capabilities?.cleanup) {
+        items.push(`<button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="cleanup" aria-pressed="${cur === 'cleanup'}"><span class="tr-menu-check" aria-hidden="true">${cur === 'cleanup' ? '✓' : ''}</span><span>清理标签</span></button>`);
+        const ctx = this.c.context?.();
+        if (this.c.undoCleanup && ctx && this.c.undoCleanup.chatKey === chatKey(ctx)) {
+          items.push('<div class="tr-menu-divider" role="separator"></div>');
+          items.push('<button type="button" role="menuitem" class="tr-popover-item" data-action="cleanup-undo"><span class="tr-menu-check" aria-hidden="true"></span><span>撤销上次清理</span></button>');
+        }
+      }
+      html = `<div class="tr-inline-menu tr-mode-menu" role="menu" aria-label="切换审阅模式">${items.join('')}</div>`;
+    } else if (kind === 'rules-more') {
+      selector = '.tr-rules-more-trigger';
+      const store = ruleStore(this);
+      html = renderRulesMoreMenu({ hasRules: store.rules.length > 0, hasUnsupported: store.rules.some(isLegacyRule) });
+    } else if (kind === 'body-preset') {
+      selector = '.tr-preset-trigger';
+      html = renderBodyPresetMenu(listBodyPresets(this.c.settings()));
     }
     if (!html) return;
 
-    layer.innerHTML = html;
+    layer.innerHTML = `${shield}${html}`;
     const menu = layer.querySelector('.tr-inline-menu');
     const shellRect = shell.getBoundingClientRect();
     const trigRect = trigger.getBoundingClientRect();
-    const spaceBelow = Math.max(80, Math.floor(shellRect.bottom - trigRect.bottom - 10));
-    const top = Math.max(0, Math.floor(trigRect.bottom - shellRect.top + 4));
+    const shellH = shellRect.height || 500;
+    const spaceBelow = Math.floor(shellRect.bottom - trigRect.bottom - 8);
+    const spaceAbove = Math.floor(trigRect.top - shellRect.top - 8);
+    const measuredH = Math.ceil(menu.offsetHeight || menu.getBoundingClientRect?.().height || 120);
+    const openUp = spaceBelow < measuredH && spaceAbove > spaceBelow;
+    const maxH = Math.max(48, Math.min(280, openUp ? spaceAbove : spaceBelow));
+    const top = openUp
+      ? Math.max(4, Math.floor(trigRect.top - shellRect.top - Math.min(measuredH, maxH) - 4))
+      : Math.max(4, Math.min(Math.floor(trigRect.bottom - shellRect.top + 4), Math.max(4, Math.floor(shellH - 52))));
     menu.style.top = `${top}px`;
-    menu.style.maxHeight = `${Math.min(240, spaceBelow)}px`;
-    if (kind === 'floor') {
+    if (kind === 'body-preset') {
       const left = Math.max(8, Math.floor(trigRect.left - shellRect.left));
       menu.style.left = `${left}px`;
       menu.style.right = 'auto';
@@ -413,15 +609,9 @@ export class RevisionUI {
       menu.style.right = `${right}px`;
       menu.style.left = 'auto';
     }
+    menu.style.maxHeight = `${maxH}px`;
     trigger.setAttribute('aria-expanded', 'true');
     this.openMenu = { kind, selector };
-    if (kind === 'floor') {
-      const selected = menu.querySelector('[aria-selected="true"]');
-      if (selected && typeof menu.scrollTop === 'number') {
-        const targetTop = selected.offsetTop - Math.max(0, (menu.clientHeight - selected.offsetHeight) / 2);
-        menu.scrollTop = Math.max(0, targetTop);
-      }
-    }
   }
 
   async switchReviewFloor(messageId) {
@@ -431,9 +621,12 @@ export class RevisionUI {
       throw new Error('这句还有未完成的编辑，请先完成或取消编辑，再切换楼层。');
     }
     const msg = this.c.context()?.chat?.[messageId];
-    const targetOk = this.c.isInspectableReply ? this.c.isInspectableReply(msg) : isReply(msg);
+    const includeUser = Boolean(this.c.includeUserFor?.('single'));
+    const targetOk = this.c.isInspectableMessage
+      ? this.c.isInspectableMessage(msg, { mode: 'single', includeUser })
+      : (this.c.isInspectableReply ? this.c.isInspectableReply(msg) : isReply(msg));
     if (!targetOk) throw new Error('所选楼层已不存在或不可检测。');
-    const target = this.c.captureTarget(messageId, { allowUndoable: true });
+    const target = this.c.captureTarget(messageId, { allowUndoable: true, includeUser });
     this.panelTarget = target;
     this.edit = null;
     this.say('');
@@ -535,17 +728,24 @@ export class RevisionUI {
         this.c.selectedId = round.id;
       } else if (messageId !== undefined) {
         const msg = this.c.context()?.chat?.[messageId];
-        const allowUndoable = Boolean(this.c.hasUndoableRound?.(msg));
-        this.panelTarget = this.c.captureTarget(messageId, { allowUndoable });
+        const allowUndoable = Boolean(this.c.hasUndoableRound?.(msg, { includeUser: true }));
+        const includeUser = Boolean(this.c.includeUserFor?.('single'));
+        this.panelTarget = this.c.captureTarget(messageId, { allowUndoable, includeUser });
         const reusable = !force ? this.c.freshRound(this.panelTarget) : null;
         this.panelRoundId = reusable ? reusable.id : null;
         if (reusable) this.c.selectedId = reusable.id;
       } else if (opening || !this.panelTarget) {
-        const latest = this.c.latestReply({ allowUndoable: true });
-        if (latest >= 0) {
-          this.panelTarget = this.c.captureTarget(latest, { allowUndoable: true });
-          const reusable = this.c.freshRound(this.panelTarget);
-          if (reusable) { this.panelRoundId = reusable.id; this.c.selectedId = reusable.id; }
+        if (hasActiveChat(this.c.context())) {
+          const includeUser = Boolean(this.c.includeUserFor?.('single'));
+          const latest = this.c.latestEligibleMessage ? this.c.latestEligibleMessage('single', { allowUndoable: true }) : this.c.latestReply({ allowUndoable: true });
+          if (latest >= 0) {
+            this.panelTarget = this.c.captureTarget(latest, { allowUndoable: true, includeUser });
+            const reusable = this.c.freshRound(this.panelTarget);
+            if (reusable) { this.panelRoundId = reusable.id; this.c.selectedId = reusable.id; }
+          }
+        } else {
+          this.panelTarget = null;
+          this.panelRoundId = null;
         }
       }
     }
@@ -556,15 +756,16 @@ export class RevisionUI {
     }
     if (this.c.settings().enabled !== false && this.panelTarget && (force || !this.panelRound())) {
       const msg = this.panelTarget.message;
-      if (!isReply(msg) && this.c.hasUndoableRound?.(msg)) return;
+      const includeUser = Boolean(this.c.includeUserFor?.('single'));
+      if (!isReply(msg) && !(includeUser && msg?.is_user && !msg?.is_system && typeof msg?.mes === 'string' && msg.mes.trim()) && this.c.hasUndoableRound?.(msg, { includeUser: true })) return;
       await this.detectPanelTarget({ skipManualConfirm: force });
     }
   }
   async openDetected(round) {
     if (this.c.settings().enabled === false) return false;
     const target = this.targetForRound(round);
-    // A result finishing in the background must not replace another active floor, batch session, or settings draft.
-    if (this.dialog.open && (this.screen !== 'review' || this.reviewMode === 'batch' || !this.c.sameTarget(target, this.panelTarget))) return false;
+    // A result finishing in the background must not replace another active floor, batch/cleanup session, or settings draft.
+    if (this.dialog.open && (this.screen !== 'review' || this.reviewMode !== 'single' || !this.c.sameTarget(target, this.panelTarget))) return false;
     await this.open(undefined, { force: false, round });
     return true;
   }
@@ -635,6 +836,10 @@ export class RevisionUI {
       renderBatchPanel(this, renderModeButton(this));
       return;
     }
+    if (this.reviewMode === 'cleanup' && this.capabilities?.cleanup) {
+      renderCleanupPanel(this, renderModeButton(this));
+      return;
+    }
     renderReviewPanel(this);
   }
   selectionState(r) { return reviewSelectionState(this, r); }
@@ -689,12 +894,26 @@ export class RevisionUI {
   }
   async click(e) {
     if (handleRuleChoiceSummaryClick(this, e)) return;
+    if (this.openMenu && e.target.closest?.('[data-popover-shield]')) {
+      e.preventDefault();
+      e.stopPropagation();
+      const prev = this.openMenu;
+      this.closePopoverMenu(false);
+      if (prev.kind === 'floor' && prev.pendingFloorId !== prev.activeFloor && prev.pendingFloorId >= 0) {
+        await this.switchReviewFloor(prev.pendingFloorId);
+      }
+      return;
+    }
     const b = e.target.closest('button');
-    if (this.openMenu && !e.target.closest?.('.tr-inline-menu') && b?.dataset?.action !== 'toggle-floor-menu' && b?.dataset?.action !== 'toggle-mode-menu') {
+    if (this.openMenu && !e.target.closest?.('.tr-inline-menu, .tr-floor-wheel-wrap') && !['toggle-floor-menu', 'toggle-mode-menu', 'toggle-rules-more', 'toggle-preset-menu'].includes(b?.dataset?.action)) {
       this.closePopoverMenu(false);
     }
     if (!b || b.disabled || b.type === 'submit') return;
     const data = b.dataset;
+
+    if ((this.openMenu?.kind === 'rules-more' && e.target.closest?.('.tr-rules-more-menu')) || (this.openMenu?.kind === 'body-preset' && e.target.closest?.('.tr-preset-menu'))) {
+      this.closePopoverMenu(false);
+    }
 
     if (data.action === 'close') {
       if (this.hasUnappliedBatchEdits?.() && !globalThis.confirm('当前批量审查还有未应用的手工修改，关闭面板会清空这些修改，确定关闭吗？')) return;
@@ -712,8 +931,29 @@ export class RevisionUI {
       this.openPopoverMenu('floor', b);
       return;
     }
-    if (data.action === 'toggle-mode-menu' && this.capabilities?.batchReview) {
+    if (data.action === 'toggle-mode-menu' && (this.capabilities?.batchReview || this.capabilities?.cleanup)) {
       this.openPopoverMenu('mode', b);
+      return;
+    }
+    if (data.action === 'toggle-rules-more') {
+      this.openPopoverMenu('rules-more', b);
+      return;
+    }
+    if (data.action === 'toggle-preset-menu' && this.capabilities?.bodyPresets) {
+      this.openPopoverMenu('body-preset', b);
+      return;
+    }
+    if (data.action === 'wheel-floor' && this.capabilities?.floorSwitcher) {
+      if (this.openMenu?.kind === 'floor' && this.openMenu.isScrolling) {
+        const wheel = this.dialog.querySelector('.tr-floor-wheel');
+        if (wheel) wheel.scrollTop = (this.openMenu.activeIdx ?? 0) * (this.openMenu.rowHeight ?? 30);
+        this.openMenu.isScrolling = false;
+        return;
+      }
+      const floorId = Number(data.wheelFloor);
+      const activeFloor = this.openMenu?.activeFloor;
+      this.closePopoverMenu(false);
+      if (floorId !== activeFloor && floorId >= 0) await this.switchReviewFloor(floorId);
       return;
     }
     if (data.action === 'switch-floor' && this.capabilities?.floorSwitcher) {
@@ -722,22 +962,26 @@ export class RevisionUI {
       await this.switchReviewFloor(floorId);
       return;
     }
-    if (data.action === 'switch-mode' && this.capabilities?.batchReview) {
-      const nextMode = data.mode === 'batch' ? 'batch' : 'single';
+    if (data.action === 'switch-mode' && (this.capabilities?.batchReview || this.capabilities?.cleanup)) {
+      const nextMode = data.mode === 'batch' ? 'batch' : data.mode === 'cleanup' ? 'cleanup' : 'single';
       this.closePopoverMenu(false);
+      if (nextMode === 'batch' && !this.capabilities?.batchReview) return;
+      if (nextMode === 'cleanup' && !this.capabilities?.cleanup) return;
       if (nextMode === this.reviewMode) return;
       if (this.reviewMode === 'single') {
         const curRound = this.panelRound();
         if (this.edit || (curRound && curRound.groups?.some(g => this.draftFor(curRound, g.id)))) {
           throw new Error('这句还有未完成的编辑，请先完成或取消编辑，再切换模式。');
         }
-      } else if (this.batchSession?.edit) {
+      } else if (this.reviewMode === 'batch' && this.batchSession?.edit) {
         throw new Error('这句还有未完成的编辑，请先完成或取消编辑，再切换模式。');
       }
       this.reviewMode = nextMode;
       this.say('');
       if (nextMode === 'batch' && !this.batchSession.snapshot && this.batchSession.phase === 'setup') {
         loadBatchSnapshot(this);
+      } else if (nextMode === 'cleanup' && !this.cleanupSession.snapshot && this.cleanupSession.phase === 'setup') {
+        loadCleanupSnapshot(this);
       }
       this.render();
       return;
@@ -771,6 +1015,13 @@ export class RevisionUI {
       return;
     }
 
+    if (this.capabilities?.cleanup && (data.action === 'cleanup-undo' || data.action === 'dismiss-cleanup-notice')) {
+      this.closePopoverMenu(false);
+      if (await handleCleanupClick(this, data)) return;
+    }
+    if (this.screen === 'review' && this.reviewMode === 'cleanup' && this.capabilities?.cleanup) {
+      if (await handleCleanupClick(this, data)) return;
+    }
     if (this.screen === 'review' && this.reviewMode === 'batch' && this.capabilities?.batchReview) {
       if (await handleBatchClick(this, data, b, e)) return;
     }
@@ -781,6 +1032,9 @@ export class RevisionUI {
   }
   input(e) {
     const el = e.target;
+    if (this.screen === 'review' && this.reviewMode === 'cleanup' && this.capabilities?.cleanup) {
+      if (handleCleanupInput(this, el)) return;
+    }
     if (this.screen === 'review' && this.reviewMode === 'batch' && this.capabilities?.batchReview) {
       if (handleBatchInput(this, el)) return;
     }
@@ -791,6 +1045,9 @@ export class RevisionUI {
   }
   async change(e) {
     const el = e.target;
+    if (this.screen === 'review' && this.reviewMode === 'cleanup' && this.capabilities?.cleanup) {
+      if (handleCleanupChange(this, el)) return;
+    }
     if (this.screen === 'review' && this.reviewMode === 'batch' && this.capabilities?.batchReview) {
       if (handleBatchChange(this, el)) return;
     }

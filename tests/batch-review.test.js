@@ -4,8 +4,10 @@ import { RevisionController, SaveConflictError, KEY, rulesKey, verifyBatchChatSa
 import { applySelected, rebuild, normalizeScope, scopeKey, ENGINE_VERSION } from '../engine.js';
 import { restoreBase, textKey } from '../history-store.js';
 import {
-  inspectBatchFloors, createInitialBatchSelection, applyBatchPreset, applyBatchRange,
-  toggleBatchSkipReviewed, scanBatchFloors, allBatchGroups, batchSectionSelectionState,
+  inspectBatchFloors, createInitialBatchSelection, reconcileBatchSelection, rememberSelectionRefs,
+  applyBatchPreset, applyBatchRecent, applyBatchRange, toggleBatchAll, batchAllCheckState,
+  toggleBatchSkipReviewed, toggleBatchFloor, summarizeBody, formatFloorRangeLabel,
+  scanBatchFloors, allBatchGroups, batchSectionSelectionState,
 } from '../batch-scan.js';
 import { renderBatchSetup, renderBatchReview } from '../batch-view.js';
 import { finalizeBatchCommit, createEmptyBatchSession } from '../ui-batch-panel.js';
@@ -193,12 +195,131 @@ test('batch scan is side-effect free, supports cancellation, tracks extraction n
   assert.equal(cancelled, null);
 
   // Setup & Review rendering smoke check + collapsed section selection state.
-  const setupHtml = renderBatchSetup({ snapshot, selection, ruleCount: 3, scopeSummary: '全文', modeButtonHtml: '<button>批量审查</button>' });
-  assert.match(setupHtml, /选择过往楼层/);
+  const setupHtml = renderBatchSetup({ snapshot, selection, ruleCount: 3, modeButtonHtml: '<button>批量审查</button>' });
+  assert.match(setupHtml, /0处问题\/0字段/);
+  assert.match(setupHtml, /1#-3#/);
+  assert.doesNotMatch(setupHtml, /使用正文规则/);
+  assert.match(setupHtml, /data-action="batch-apply-recent"/);
+  assert.match(setupHtml, /data-batch-all/);
+  assert.match(setupHtml, /data-batch-skip-reviewed/);
+  assert.doesNotMatch(setupHtml, /清空/);
   assert.match(setupHtml, /开场白/);
   const reviewHtml = renderBatchReview({ scan, collapsedSections: new Set([scan.sections[1].id]), editable: true, modeButtonHtml: '<button>批量审查</button>', renderRow: g => `<div data-r="${g.reviewId}"></div>` });
   assert.doesNotMatch(reviewHtml, /tr-legend/);
+  assert.match(reviewHtml, /1#-3#/);
   assert.equal(batchSectionSelectionState(scan.sections[1]).selectedCount, scan.sections[1].groups.length);
+});
+
+test('summarizeBody and batch previews exclude thinking blocks, handle tag errors safely, and respect extraction tags', async () => {
+  const scope = normalizeScope({ excludeEnabled: true, excludeTags: ['thinking'] });
+  const body = '<thinking>secret reasoning 极其秘密</thinking>\n\n真正的正文极其自然。';
+  const ok = summarizeBody(body, scope);
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.preview, '真正的正文极其自然。');
+  assert.equal(ok.length, '真正的正文极其自然。'.length);
+  assert.doesNotMatch(ok.preview, /thinking|secret/);
+
+  const unclosed = summarizeBody('<thinking>leaked secret text', scope);
+  assert.equal(unclosed.status, 'tag-error');
+  assert.equal(unclosed.preview, '标签异常');
+  assert.equal(unclosed.length, 0);
+  assert.doesNotMatch(unclosed.preview, /leaked|secret/);
+
+  const onlyThinking = summarizeBody('<thinking>only internal thoughts</thinking>', scope);
+  assert.equal(onlyThinking.status, 'empty');
+  assert.equal(onlyThinking.preview, '无可检测正文');
+  assert.equal(onlyThinking.length, 0);
+
+  const extractScope = normalizeScope({ extractEnabled: true, extractTags: ['content'], excludeEnabled: true, excludeTags: ['thinking'] });
+  const noExtract = summarizeBody('<thinking>abc</thinking>\n普通段落。', extractScope);
+  assert.equal(noExtract.status, 'no-extract');
+  assert.equal(noExtract.preview, '未找到提取标签');
+  assert.equal(noExtract.length, 0);
+
+  const f = makeBatchFixture(['开场白。', body]);
+  const snap = inspectBatchFloors(f.ctl);
+  assert.doesNotMatch(snap.floors[1].preview, /thinking|secret/);
+  assert.equal(snap.floors[1].length, '真正的正文极其自然。'.length);
+  const sel = createInitialBatchSelection(snap);
+  const scan = await scanBatchFloors(f.ctl, snap, sel);
+  assert.doesNotMatch(scan.sections[0].preview, /thinking|secret/);
+  assert.equal(scan.sections[0].preview, '真正的正文极其自然。');
+});
+
+test('formatFloorRangeLabel ignores interleaved user floors and scan.rangeLabel includes zero-hit scanned floors', async () => {
+  const f = makeBatchFixture(['开场白。', '甲极其安静。', '用户发言', '丙没有命中。', '丁没有命中。']);
+  f.ctx.chat[2].is_user = true;
+  const snap = inspectBatchFloors(f.ctl);
+  assert.equal(formatFloorRangeLabel(snap.floors, []), '0#');
+  assert.equal(formatFloorRangeLabel(snap.floors, [snap.floors[1]]), '1#');
+  assert.equal(formatFloorRangeLabel(snap.floors, [snap.floors[1], snap.floors[2]]), '1#-3#');
+  assert.equal(formatFloorRangeLabel(snap.floors, [snap.floors[1], snap.floors[3]]), '已选2层');
+
+  const sel = createInitialBatchSelection(snap);
+  const scan = await scanBatchFloors(f.ctl, snap, sel);
+  assert.equal(scan.matchedCount, 1);
+  assert.equal(scan.scannedCount, 3);
+  assert.equal(scan.rangeLabel, '1#-4#');
+});
+
+test('batch recent + skipReviewed is order-independent (Q2=A), preserves manual re-checks, and supports 3-state all toggle', () => {
+  const texts = Array.from({ length: 12 }, (_, i) => `第${i}层极其安静。`);
+  const f = makeBatchFixture(texts);
+  const s = f.ctl.settings();
+  // Mark floors 9 and 10 as reviewed.
+  for (const idx of [9, 10]) {
+    const uid = `u-${idx}`;
+    f.ctx.chat[idx].extra[KEY] = { id: uid };
+    f.ctx.chatMetadata[KEY] ??= { formatVersion: 2, total: 0, rounds: [] };
+    f.ctx.chatMetadata[KEY].rounds.push({
+      id: `r-${idx}`, chatKey: '[null,0,"batch-chat"]', messageUid: uid, swipeId: 0,
+      versionKey: messageVersionKey(f.ctx.chat[idx], 0), expectedKey: textKey(f.ctx.chat[idx].mes),
+      reviewed: true, engineVersion: ENGINE_VERSION,
+      reviewedRulesKey: rulesKey(s), reviewedScopeKey: scopeKey(normalizeScope(s)),
+      groups: [], logOnly: true, log: [],
+    });
+  }
+  const snap = inspectBatchFloors(f.ctl);
+  // Order 1: recent 5 -> skipReviewed
+  const sel1 = createInitialBatchSelection(snap);
+  applyBatchRecent(snap, sel1, 5);
+  toggleBatchSkipReviewed(snap, sel1, true);
+  // Order 2: skipReviewed -> recent 5
+  const sel2 = createInitialBatchSelection(snap);
+  toggleBatchSkipReviewed(snap, sel2, true);
+  applyBatchRecent(snap, sel2, 5);
+
+  assert.deepEqual([...sel1.selectedKeys].sort(), [...sel2.selectedKeys].sort());
+  assert.equal(sel1.selectedKeys.size, 3, 'recent 5 minus 2 reviewed floors must stay 3 (never backfill)');
+  assert.equal(batchAllCheckState(snap, sel1).indeterminate, true);
+
+  // Manually re-checking a reviewed floor survives reconcileBatchSelection!
+  toggleBatchFloor(snap, sel1, snap.floors[9].key, true);
+  assert.equal(sel1.selectedKeys.has(snap.floors[9].key), true);
+  const reconciled = reconcileBatchSelection(snap, {
+    ...sel1,
+    selectedRefs: rememberSelectionRefs(snap, sel1),
+  });
+  assert.equal(reconciled.selectedKeys.has(snap.floors[9].key), true);
+
+  // Turning skipReviewed OFF restores floor 10 from baseSelectedKeys.
+  toggleBatchSkipReviewed(snap, reconciled, false);
+  assert.equal(reconciled.selectedKeys.size, 5);
+  assert.equal(reconciled.selectedKeys.has(snap.floors[10].key), true);
+
+  // Checking ALL selects all non-greeting floors; unchecking clears all including manually included 0#.
+  toggleBatchAll(snap, reconciled, true);
+  assert.equal(reconciled.selectedKeys.size, 11);
+  assert.equal(batchAllCheckState(snap, reconciled).checked, true);
+  toggleBatchFloor(snap, reconciled, snap.floors[0].key, true);
+  assert.equal(reconciled.selectedKeys.size, 12);
+  toggleBatchAll(snap, reconciled, false);
+  assert.equal(reconciled.selectedKeys.size, 0);
+  assert.equal(batchAllCheckState(snap, reconciled).indeterminate, false);
+  assert.equal(batchAllCheckState(snap, reconciled).checked, false);
+
+  assert.throws(() => applyBatchRecent(snap, reconciled, '0'), /大于 0/);
+  assert.throws(() => applyBatchRecent(snap, reconciled, 'abc'), /大于 0/);
 });
 
 test('commitBatch uses one save & verify, aborts with zero writes on last-floor conflict, supports partial applies & empty-floor undo', async () => {

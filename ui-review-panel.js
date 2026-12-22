@@ -1,20 +1,34 @@
 // Body-review screen, shared inline revision row/editor, and body-review event handlers.
 import { escapeHTML as esc, inlineHTML, proposal, ready, hasUnappliedManualEdits } from './engine.js';
-import { clone, chatKey } from './controller.js';
+import { clone, chatKey, hasActiveChat } from './controller.js';
 import { button, glyph, icon, renderChangeLog } from './ui-primitives.js';
 
-export function renderModeButton(ui) {
-  if (!ui.capabilities?.batchReview) return '';
+export function renderModeButton(ui, { disabled = false } = {}) {
+  if (!ui.capabilities?.batchReview && !ui.capabilities?.cleanup) return '';
   const expanded = ui.openMenu?.kind === 'mode';
-  const label = ui.reviewMode === 'batch' ? '批量审查' : '当前楼层';
-  return button(label, `class="tr-bar-btn tr-mode-trigger" data-action="toggle-mode-menu" aria-haspopup="menu" aria-expanded="${expanded}"`);
+  const label = ui.reviewMode === 'batch' ? '批量审查' : ui.reviewMode === 'cleanup' ? '清理标签' : '当前楼层';
+  return button(label, `class="tr-bar-btn tr-mode-trigger" data-action="toggle-mode-menu" aria-haspopup="menu" aria-expanded="${expanded}"${disabled ? ' disabled' : ''}`);
 }
 
-export function renderFloorButton(ui, floor) {
+export function renderFloorButton(ui, floor, { disabled = false } = {}) {
   if (floor === null || floor === undefined || floor < 0) return '';
   if (!ui.capabilities?.floorSwitcher) return `　${floor}#`;
   const expanded = ui.openMenu?.kind === 'floor';
-  return button(`${floor}#`, `class="tr-bar-btn tr-floor-trigger" data-action="toggle-floor-menu" aria-haspopup="listbox" aria-expanded="${expanded}" aria-label="切换楼层，当前 ${floor}#"`);
+  return button(`${floor}#`, `class="tr-bar-btn tr-floor-trigger" data-action="toggle-floor-menu" aria-haspopup="listbox" aria-expanded="${expanded}" aria-label="切换楼层，当前 ${floor}#"${disabled ? ' disabled' : ''}`);
+}
+
+function renderReviewBar(ui, { count = 0, fieldCount = 0, floor = -1, floorInteractive = true, modeDisabled = false, scanAction = 'scan', scanLabel = '重新检测', scanDisabled = false } = {}) {
+  const showFloor = floor !== null && floor !== undefined && floor >= 0;
+  const floorHtml = showFloor
+    ? (floorInteractive ? renderFloorButton(ui, floor) : renderFloorButton(ui, floor, { disabled: true }))
+    : '';
+  const metaHtml = ui.capabilities?.floorSwitcher
+    ? `<div class="tr-review-meta"><span title="字段按可独立修订的句段计数">${count}处问题/${fieldCount}字段</span>${floorHtml}</div>`
+    : `<span title="字段按可独立修订的句段计数">${count}处问题/${fieldCount}字段${showFloor ? `　${floor}#` : ''}</span>`;
+  const actionsHtml = ui.capabilities?.batchReview
+    ? `<div class="tr-review-actions">${renderModeButton(ui, { disabled: modeDisabled })}${button(scanLabel, `class="tr-bar-btn" data-action="${scanAction}"${scanDisabled ? ' disabled' : ''}`)}</div>`
+    : button(scanLabel, `data-action="${scanAction}"${scanDisabled ? ' disabled' : ''}`);
+  return `<div class="tr-review-bar">${metaHtml}${actionsHtml}</div>`;
 }
 
 export function renderPendingSaveBanner(ui) {
@@ -42,34 +56,53 @@ export function renderPendingSaveBanner(ui) {
 
 export function renderReviewPanel(ui) {
   ui.reviewSelection = null;
-  const pendingHtml = renderPendingSaveBanner(ui);
+  const pendingHtml = renderPendingSaveBanner(ui) + (ui.renderCleanupNotice?.() ?? '');
   if (ui.c.settings().enabled === false) {
     ui.body(`${pendingHtml}<div class="tr-empty">插件已停用。可以在“设置”中重新启用。</div>`);
     return;
   }
-  const modeBtn = renderModeButton(ui);
   const ctx = ui.c.context?.();
-  const hasAnyFloor = Boolean(ui.capabilities?.floorSwitcher && Array.isArray(ctx?.chat) && ctx.chat.some((m, i) => ui.c.isInspectableReply ? ui.c.isInspectableReply(m) : (m && !m.is_user && !m.is_system && typeof m.mes === 'string' && m.mes.trim())));
+  const activeChat = hasActiveChat(ctx);
+  const includeUser = Boolean(ui.c.includeUserFor?.('single'));
+  const hasAnyFloor = Boolean(activeChat && ui.capabilities?.floorSwitcher && Array.isArray(ctx?.chat) && ctx.chat.some(m => ui.c.isInspectableMessage ? ui.c.isInspectableMessage(m, { mode: 'single', includeUser }) : (ui.c.isInspectableReply ? ui.c.isInspectableReply(m) : (m && !m.is_user && !m.is_system && typeof m.mes === 'string' && m.mes.trim()))));
   if (ui.detecting) {
     const floor = ui.targetFloor?.() ?? null;
     const bar = ui.capabilities?.batchReview
-      ? `<div class="tr-review-bar"><div class="tr-review-meta"><span>检测中</span></div><div class="tr-review-actions">${modeBtn}</div></div>`
+      ? renderReviewBar(ui, { count: 0, fieldCount: 0, floor: floor !== null && floor >= 0 ? floor : 0, floorInteractive: false, modeDisabled: false, scanAction: 'scan', scanLabel: '检测中', scanDisabled: true })
       : '';
     ui.body(`${pendingHtml}${bar}<div class="tr-empty">正在检测${floor === null || floor < 0 ? '所选楼层' : ` ${floor}#`}……</div>`);
     return;
   }
   const r = ui.panelRound();
   if (!r) {
-    const emptyBar = ui.capabilities?.batchReview
-      ? `<div class="tr-review-bar"><div class="tr-review-meta">${hasAnyFloor ? renderFloorButton(ui, ui.c.latestReply?.({ allowUndoable: true }) ?? -1) : ''}</div><div class="tr-review-actions">${modeBtn}</div></div>`
-      : '';
-    ui.body(`${pendingHtml}${emptyBar}<div class="tr-empty">${ui.panelTarget ? '尚未获得所选楼层的检测结果。' : '打开一条 AI 回复后开始检测。'}${button(ui.panelTarget ? '重新检测' : '检测最新回复', `data-action="${ui.panelTarget ? 'scan' : 'scan-latest'}"`)}</div>`);
+    if (ui.capabilities?.batchReview || ui.capabilities?.floorSwitcher) {
+      const targetFloorId = ui.panelTarget ? (ui.targetFloor?.() ?? -1) : -1;
+      const fallbackFloor = activeChat && hasAnyFloor
+        ? (ui.c.latestEligibleMessage ? ui.c.latestEligibleMessage('single', { allowUndoable: true }) : (ui.c.latestReply?.({ allowUndoable: true }) ?? 0))
+        : 0;
+      const shownFloor = targetFloorId >= 0 ? targetFloorId : fallbackFloor;
+      const bar = renderReviewBar(ui, {
+        count: 0,
+        fieldCount: 0,
+        floor: shownFloor >= 0 ? shownFloor : 0,
+        floorInteractive: activeChat && hasAnyFloor,
+        modeDisabled: !activeChat,
+        scanAction: ui.panelTarget ? 'scan' : 'scan-latest',
+        scanLabel: '重新检测',
+        scanDisabled: !activeChat || (!ui.panelTarget && !hasAnyFloor),
+      });
+      const message = !activeChat
+        ? '请先打开一个聊天后再开始检测。'
+        : ui.panelTarget ? '尚未获得所选楼层的检测结果。' : '打开一条消息后开始检测。';
+      ui.body(`${pendingHtml}${bar}<div class="tr-empty">${message}</div>`);
+      return;
+    }
+    ui.body(`${pendingHtml}<div class="tr-empty">${ui.panelTarget ? '尚未获得所选楼层的检测结果。' : '打开一条 AI 回复后开始检测。'}${button(ui.panelTarget ? '重新检测' : '检测最新回复', `data-action="${ui.panelTarget ? 'scan' : 'scan-latest'}"`)}</div>`);
     return;
   }
   const editable = ui.c.editable(r);
   const canUndo = typeof ui.c.canUndoRound === 'function' ? ui.c.canUndoRound(r) : Boolean(r.undo && editable);
   const floor = ui.c.locateRound(r, { allowEmpty: r.expected === '' && Boolean(r.undo) });
-  const floorHtml = floor >= 0 ? renderFloorButton(ui, floor) : '';
   const stale = [...(ui.drafts?.values() ?? [])].filter(d => d.chatKey === r.chatKey && d.messageUid === r.messageUid && !ui.draftFor(r, d.groupId));
   const staleDrafts = stale.length
     ? `<details class="tr-stale-drafts"><summary>${stale.length} 份旧草稿需人工核对</summary>${stale.map(d => `<div class="tr-stale-draft-item"><label>旧草稿<textarea readonly rows="3">${esc(d.text)}</textarea></label>${button('放弃此旧草稿', `data-action="discard-stale-draft" data-draft-key="${esc(d.key)}"`)}</div>`).join('')}</details>`
@@ -78,13 +111,17 @@ export function renderReviewPanel(ui) {
     ? `<div class="tr-save-pending"><span>当前记录已不可编辑，但仍有未应用的手改内容占用保护容量。</span>${button('放弃未应用手改', `data-action="discard-round-edits" data-round-id="${esc(r.id)}"`)}<details><summary>复制未应用手改</summary>${r.groups.filter(g => ((g.manual && g.draft != null) || g.userEdited) && ready(g)).map(g => `<textarea readonly rows="2">${esc(proposal(g))}</textarea>`).join('')}</details></div>`
     : '';
   const recordFailure = ui.c.recordSaveError ? `<div class="tr-save-pending">检测记录尚未可靠保存。${button('重试保存记录', 'data-action="retry-record-save"')}</div>` : '';
-  const metaHtml = ui.capabilities?.floorSwitcher
-    ? `<div class="tr-review-meta"><span title="字段按可独立修订的句段计数">${r.count}处问题/${r.groups.length}字段</span>${floorHtml}</div>`
-    : `<span title="字段按可独立修订的句段计数">${r.count}处问题/${r.groups.length}字段${floor >= 0 ? `　${floor}#` : ''}</span>`;
-  const actionsHtml = ui.capabilities?.batchReview
-    ? `<div class="tr-review-actions">${modeBtn}${button('重新检测', 'class="tr-bar-btn" data-action="scan"')}</div>`
-    : button('重新检测', 'data-action="scan"');
-  ui.body(`${pendingHtml}<div class="tr-review-bar">${metaHtml}${actionsHtml}</div>${recordFailure}${uneditableEdits}${staleDrafts}${!editable && !canUndo ? `<p class="tr-meta">${floor < 0 ? '所选楼层已不存在或身份无法确认，请重新选择该楼层。' : '正文或检测范围已变化，请重新检测。'}</p>` : ''}<div class="tr-rows">${r.groups.map(g => ui.row(g, editable)).join('') || `<p class="tr-empty">${esc(r.notice || '未发现匹配的问题。')}</p>`}</div>`);
+  const barHtml = renderReviewBar(ui, {
+    count: r.count,
+    fieldCount: r.groups.length,
+    floor,
+    floorInteractive: floor >= 0,
+    modeDisabled: false,
+    scanAction: 'scan',
+    scanLabel: '重新检测',
+    scanDisabled: false,
+  });
+  ui.body(`${pendingHtml}${barHtml}${recordFailure}${uneditableEdits}${staleDrafts}${!editable && !canUndo ? `<p class="tr-meta">${floor < 0 ? '所选楼层已不存在或身份无法确认，请重新选择该楼层。' : '正文或检测范围已变化，请重新检测。'}</p>` : ''}<div class="tr-rows">${r.groups.map(g => ui.row(g, editable)).join('') || `<p class="tr-empty">${esc(r.notice || '未发现匹配的问题。')}</p>`}</div>`);
   if (r.log?.length) ui.dialog.querySelector('.tr-main')?.insertAdjacentHTML('beforeend', renderChangeLog(r.log));
   ui.reviewFooter(r, editable);
 }
@@ -263,9 +300,10 @@ export async function handleReviewClick(ui, data, b, e) {
     }
     case 'finish-review': await ui.c.finishReview(ui.panelRound()); ui.say('本轮已完成，未应用的内容保留，不再提醒。'); return true;
     case 'scan-latest': {
-      const latest = ui.c.latestReply();
-      if (latest < 0) throw new Error('当前没有可检测的 AI 回复。');
-      ui.panelTarget = ui.c.captureTarget(latest); ui.panelRoundId = null; ui.edit = null;
+      const latest = ui.c.latestEligibleMessage ? ui.c.latestEligibleMessage('single') : ui.c.latestReply();
+      if (latest < 0) throw new Error('当前没有可检测的消息。');
+      const includeUser = Boolean(ui.c.includeUserFor?.('single'));
+      ui.panelTarget = ui.c.captureTarget(latest, { includeUser }); ui.panelRoundId = null; ui.edit = null;
       await ui.detectPanelTarget(); return true;
     }
     case 'scan': {

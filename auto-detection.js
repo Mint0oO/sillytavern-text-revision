@@ -37,8 +37,9 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
   const liveId = snapshot => {
     if (!snapshot || snapshot.epoch !== epoch || snapshot.key !== chatKey(c.context()) || !enabled()) return -1;
     let messageId;
-    try { messageId = c.resolveTarget(snapshot.target); } catch { return -1; }
+    try { messageId = c.resolveTarget(snapshot.target, { includeUser: false }); } catch { return -1; }
     const message = c.context().chat[messageId];
+    if (!isReply(message)) return -1;
     const sid = swipeId(message);
     return messageId === c.latestReply() && message.mes === snapshot.text && sid === snapshot.swipe && messageVersionKey(message, sid) === snapshot.versionKey && hasConsistentSwipe(message, sid, message.mes) ? messageId : -1;
   };
@@ -98,6 +99,7 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
         const curId = liveId(snapshot);
         if (curId < 0 || round.reviewed) throw new AutoCommitDeferredError();
         const curMsg = c.context().chat[curId];
+        if (!isReply(curMsg)) throw new AutoCommitDeferredError();
         if (ui.hasProtectedFloorEdits?.(curMsg)) throw new AutoCommitDeferredError();
       };
       // An actual automatic edit saves the new body, log and detection together.
