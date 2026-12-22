@@ -1,4 +1,4 @@
-import { RevisionController, SaveConflictError, KEY, isReply, clone } from './controller.js';
+import { RevisionController, SaveConflictError, KEY, messageRole, clone } from './controller.js';
 import { RevisionUI } from './ui.js';
 import { attachAutoDetection } from './auto-detection.js';
 import { collectRegex } from './regex-worker.js';
@@ -16,23 +16,17 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
 #tr-root::backdrop{background:transparent}
 #tr-launcher{display:none!important}
 #tr-root .tr-head nav button[data-action="close"]{display:none}
-#tr-root .tr-sf-bar{flex:none;display:flex;align-items:center;gap:8px;padding:6px 16px;border-bottom:1px solid var(--tr-border);background:var(--tr-surface);font-size:13px}
-#tr-root .tr-sf-floor-wrap{flex:1;min-width:0;display:flex;align-items:center;gap:8px;color:var(--tr-muted)}
-#tr-root .tr-sf-floor-wrap>span{flex:none;white-space:nowrap}
-#tr-root .tr-sf-floor{flex:1;min-width:0;height:32px;min-height:32px;padding:4px 8px;font-size:13px;border:1px solid var(--tr-border);border-radius:6px;background:var(--tr-surface);color:var(--tr-ink)}
-#tr-root .tr-sf-sync{flex:none;height:32px;min-height:32px;padding:0 10px;border:1px solid var(--tr-border);border-radius:6px;background:var(--tr-surface);color:var(--tr-ink);font-size:13px;white-space:nowrap}
-#tr-root .tr-sf-sync:hover:not(:disabled){background:var(--tr-soft)}
+#tr-root .tr-head nav button.tr-sf-sync-nav{color:var(--tr-muted);font-size:13px}
+#tr-root .tr-head nav button.tr-sf-sync-nav:hover:not(:disabled){color:var(--tr-ink)}
 #tr-root .tr-sf-export-text{min-height:220px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.5;margin-top:8px}
 #tr-root .tr-sf-confirm-tip{margin:8px 0;padding:8px 10px;border:1px solid var(--tr-strike);border-radius:6px;color:var(--tr-strike);font-size:12px;background:color-mix(in srgb,var(--tr-strike) 8%,var(--tr-surface))}
 #tr-sf-sizer{display:block;opacity:0;pointer-events:none;user-select:none}
-@media(max-width:640px){#tr-root{width:100%;height:100%}#tr-root .tr-sf-bar{padding:6px 8px}}
+@media(max-width:640px){#tr-root{width:100%;height:100%}}
 @media(max-width:480px){
 #tr-root .tr-head{padding:6px 10px;gap:4px}
 #tr-root h2{font-size:15px}
 #tr-root .tr-head nav{gap:2px;flex-wrap:nowrap}
 #tr-root .tr-head nav button{font-size:13px;padding:4px 6px;min-height:34px;white-space:nowrap}
-#tr-root .tr-sf-bar{padding:6px 10px;gap:6px}
-#tr-root .tr-sf-floor-wrap>span{display:none}
 #tr-root .tr-review-bar{gap:4px;white-space:normal}
 #tr-root .tr-foot{padding:6px 10px;gap:6px;min-height:48px}
 #tr-root .tr-foot .tr-check{white-space:nowrap;font-size:12px}
@@ -181,7 +175,8 @@ function normalizeMessage(rec, fallbackIndex, existingByKey, uidMap) {
   const isUser = typeof rec?.is_user === 'boolean' ? rec.is_user : rec?.role === 'user';
   const isSystem = typeof rec?.is_system === 'boolean' ? rec.is_system : rec?.role === 'system';
   const swipeId = Number.isInteger(Number(rec?.swipe_id)) && Number(rec.swipe_id) >= 0 ? Number(rec.swipe_id) : 0;
-  const swipes = Array.isArray(rec?.swipes) ? clone(rec.swipes) : [mes];
+  const hasSwipes = Array.isArray(rec?.swipes);
+  const swipes = hasSwipes ? clone(rec.swipes) : undefined;
   const swipeInfo = Array.isArray(rec?.swipe_info) ? clone(rec.swipe_info) : undefined;
   const sfId = rec?.message_id !== undefined && Number.isInteger(Number(rec.message_id)) && Number(rec.message_id) >= 0
     ? Number(rec.message_id)
@@ -197,13 +192,31 @@ function normalizeMessage(rec, fallbackIndex, existingByKey, uidMap) {
     extra[KEY] = { ...(extra[KEY] || {}), id: persistedUid };
     uidMap[sfUidKey] = persistedUid;
   }
+  const name = typeof rec?.name === 'string' ? rec.name : '';
+  // Update existing message object in place so WeakMap floor identity survives syncChat().
+  if (existing) {
+    existing.is_user = Boolean(isUser);
+    existing.is_system = Boolean(isSystem);
+    existing.mes = mes;
+    existing.name = name;
+    existing.swipe_id = swipeId;
+    if (hasSwipes) existing.swipes = swipes;
+    else delete existing.swipes;
+    if (swipeInfo) existing.swipe_info = swipeInfo;
+    else delete existing.swipe_info;
+    existing.extra = extra;
+    existing.__sfId = sfId;
+    existing.__sfDbId = sfDbId;
+    existing.__sfUidKey = sfUidKey;
+    return existing;
+  }
   return {
     is_user: Boolean(isUser),
     is_system: Boolean(isSystem),
     mes,
-    name: typeof rec?.name === 'string' ? rec.name : '',
+    name,
     swipe_id: swipeId,
-    swipes,
+    ...(hasSwipes ? { swipes } : {}),
     ...(swipeInfo ? { swipe_info: swipeInfo } : {}),
     extra,
     __sfId: sfId,
@@ -347,23 +360,30 @@ export function createStarfallHost() {
     return context;
   };
 
-  const verifyStarfallSave = async (c, round, text, before, requireRecord = false) => {
+  const verifyStarfallSave = async (c, round, text, before, requireRecord = false, options = {}) => {
     const savedMeta = readJson(`${META_PREFIX}${c.chatId}`, {});
     const expectedRecord = c.chatMetadata?.[KEY]?.rounds?.find(item => item.id === round.id);
     const savedRecord = savedMeta?.[KEY]?.rounds?.find(item => item.id === round.id);
     const recordMatches = Boolean(expectedRecord && savedRecord) &&
       JSON.stringify(savedRecord) === JSON.stringify(expectedRecord) &&
       JSON.stringify(savedMeta?.[KEY]) === JSON.stringify(c.chatMetadata?.[KEY]);
-    if (!recordMatches) throw new SaveConflictError('old', '本地记录尚未保存这次检测或审阅状态。');
-    if (requireRecord) return;
+    const mode = options.mode ?? (before === undefined ? 'review-status' : 'body');
+    if (requireRecord) {
+      if (!recordMatches) throw new SaveConflictError('old', '本地记录尚未保存这次检测或审阅状态。');
+      return { metadata: savedMeta };
+    }
+    if (!recordMatches && mode === 'review-status') {
+      throw new SaveConflictError('old', '本地记录尚未保存这次审阅状态。');
+    }
 
-    const msg = c.chat[round.messageId];
+    const msg = c.chat[round.messageId] ?? (c.chat ?? []).find(m => m?.extra?.[KEY]?.id === round.messageUid);
     const sfId = msg?.__sfId ?? round.messageId;
     const sfDbId = msg?.__sfDbId ?? null;
     const reader = globalThis.getChatMessagesAsync ?? globalThis.getChatMessages;
     if (typeof reader !== 'function') {
       if (!msg || msg.mes !== text) throw new SaveConflictError(msg?.mes === before ? 'old' : 'diverged', '正文保存状态未确认。');
-      return;
+      if (!recordMatches) throw new SaveConflictError('diverged', '本地记录与正文不一致。');
+      return { metadata: savedMeta };
     }
 
     let records = null;
@@ -375,13 +395,62 @@ export function createStarfallHost() {
     }
     const targetRec = records?.find(r => (sfDbId !== null && Number(r?.db_id) === sfDbId) || Number(r?.message_id) === sfId) ?? (records?.length === 1 ? records[0] : null);
     if (!targetRec) throw new SaveConflictError('diverged', '星落中未找到对应楼层消息。');
+    if (round.role) {
+      const recRole = (typeof targetRec.is_system === 'boolean' && targetRec.is_system) || targetRec.role === 'system'
+        ? 'system'
+        : ((typeof targetRec.is_user === 'boolean' ? targetRec.is_user : targetRec.role === 'user') ? 'user' : 'assistant');
+      if (recRole !== round.role) throw new SaveConflictError('diverged', '星落消息角色已变化。');
+    }
     const savedText = typeof targetRec.message === 'string' ? targetRec.message : targetRec.mes;
     if (savedText !== text) {
       throw new SaveConflictError(savedText === before ? 'old' : 'diverged', savedText === before ? '星落尚未保存这次修改。' : '星落里的正文已变化，请核对。');
     }
+    if (!recordMatches) throw new SaveConflictError('diverged', '本地记录尚未与正文同步。');
+    return { metadata: savedMeta };
   };
 
-  return { context, syncChat, verifyStarfallSave, storage };
+  const verifyStarfallBatchSave = async (c, plan, expectedMeta, { serverBaseMeta, serverBaseMetaKnown = false } = {}) => {
+    const savedMetaRoot = readJson(`${META_PREFIX}${c.chatId}`, {});
+    const savedMeta = savedMetaRoot?.[KEY] ?? null;
+    const metaIsExpected = JSON.stringify(savedMeta) === JSON.stringify(expectedMeta ?? null);
+    const metaIsBase = Boolean(serverBaseMetaKnown) && JSON.stringify(savedMeta) === JSON.stringify(serverBaseMeta ?? null);
+
+    const items = plan?.items ?? [];
+    if (!items.length) return { metadata: { [KEY]: savedMeta }, messages: [] };
+    const rawRecords = await fetchStarfallMessages();
+    const recRoleOf = r => ((typeof r?.is_system === 'boolean' && r.is_system) || r?.role === 'system')
+      ? 'system'
+      : ((typeof r?.is_user === 'boolean' ? r.is_user : r?.role === 'user') ? 'user' : 'assistant');
+
+    let allAfter = true;
+    let allBefore = true;
+    for (const item of items) {
+      const localMsg = item.liveMessage
+        ?? (item.messageUid ? (c.chat ?? []).find(m => m?.extra?.[KEY]?.id === item.messageUid) : null)
+        ?? c.chat?.[item.messageId]
+        ?? null;
+      const sfId = localMsg?.__sfId ?? item.messageId;
+      const sfDbId = localMsg?.__sfDbId ?? null;
+      const targetRec = rawRecords.find(r => (sfDbId !== null && Number(r?.db_id) === sfDbId) || Number(r?.message_id) === sfId);
+      if (!targetRec) throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 星落中未找到对应楼层消息。`);
+      if (item.role && recRoleOf(targetRec) !== item.role) {
+        throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 星落消息角色已变化。`);
+      }
+      const savedText = typeof targetRec.message === 'string' ? targetRec.message : targetRec.mes;
+      const isAfter = savedText === item.after;
+      const isBefore = savedText === item.before;
+      if (!isAfter) allAfter = false;
+      if (!isBefore) allBefore = false;
+      if (!isAfter && !isBefore) {
+        throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 星落正文已出现第三方修改。`);
+      }
+    }
+    if (allAfter && metaIsExpected) return { metadata: { [KEY]: savedMeta }, messages: rawRecords };
+    if (allBefore && metaIsBase) throw new SaveConflictError('old', '星落仍为修改前旧稿。');
+    throw new SaveConflictError('diverged', '星落正文与本地保存状态不一致。');
+  };
+
+  return { context, syncChat, verifyStarfallSave, verifyStarfallBatchSave, storage };
 }
 
 function setupExportModal(ui) {
@@ -435,66 +504,16 @@ function setupExportModal(ui) {
   return { modal, openExport };
 }
 
-function attachFloorBar(ui, host) {
-  const shell = ui.dialog.querySelector('.tr-shell');
-  const head = ui.dialog.querySelector('.tr-head');
-  if (!shell || !head) return { refresh: () => { } };
-  const bar = document.createElement('div');
-  bar.className = 'tr-sf-bar';
-  bar.innerHTML = '<label class="tr-sf-floor-wrap"><span>检测楼层</span><select class="tr-sf-floor" aria-label="选择要检测的楼层"></select></label><button type="button" class="tr-sf-sync">同步</button>';
-  head.after(bar);
-
-  const select = bar.querySelector('.tr-sf-floor');
-  const syncBtn = bar.querySelector('.tr-sf-sync');
-
-  const isInspectable = msg => (ui.c.isInspectableReply ? ui.c.isInspectableReply(msg) : isReply(msg));
-
-  const refresh = () => {
-    bar.hidden = ui.screen !== 'review';
-    if (bar.hidden) return;
-    const chat = host.context.chat || [];
-    const options = [];
-    for (let i = chat.length - 1; i >= 0; i--) {
-      const msg = chat[i];
-      if (!isInspectable(msg)) continue;
-      const trimmed = msg.mes.replace(/\s+/g, ' ').trim();
-      const preview = trimmed.slice(0, 18) + (trimmed.length > 18 ? '…' : '');
-      options.push(`<option value="${i}">${i}# · ${preview.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</option>`);
-    }
-    if (!options.length) {
-      select.innerHTML = '<option value="">暂无 AI 回复</option>';
-      select.disabled = true;
-      return;
-    }
-    select.disabled = false;
-    select.innerHTML = options.join('');
-    const activeFloor = ui.targetFloor() ?? ui.c.latestReply({ allowUndoable: true });
-    if (activeFloor !== null && activeFloor >= 0 && chat[activeFloor] && isInspectable(chat[activeFloor])) {
-      select.value = String(activeFloor);
-    }
-  };
-
-  select.addEventListener('change', () => {
-    const id = Number(select.value);
-    if (!Number.isInteger(id) || id < 0) return;
-    ui.run(async () => {
-      await host.syncChat();
-      if (!isInspectable(host.context.chat[id])) throw new Error('所选楼层已不存在，请刷新同步。');
-      await ui.open(id, { force: false });
-    });
-  });
-
-  syncBtn.addEventListener('click', () => {
-    ui.run(async () => {
-      const prev = ui.targetFloor();
-      await host.syncChat();
-      const target = prev !== null && isInspectable(host.context.chat[prev]) ? prev : ui.c.latestReply({ allowUndoable: true });
-      await ui.open(target >= 0 ? target : undefined, { force: false });
-      ui.say('已同步星落最新对话。');
-    });
-  });
-
-  return { refresh };
+function injectSyncNavButton(ui) {
+  if (ui.screen !== 'review') return;
+  const nav = ui.dialog.querySelector('.tr-head nav');
+  if (!nav || nav.querySelector('[data-action="sf-sync"]')) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'tr-sf-sync-nav';
+  btn.dataset.action = 'sf-sync';
+  btn.textContent = '同步';
+  nav.prepend(btn);
 }
 
 export async function initStarfall() {
@@ -547,15 +566,21 @@ export async function initStarfall() {
   }
 
   const host = createStarfallHost();
-  const c = new RevisionController(() => host.context, host.verifyStarfallSave);
-  const ui = new RevisionUI(c);
+  const c = new RevisionController(() => host.context, host.verifyStarfallSave, { verifyBatchSave: host.verifyStarfallBatchSave });
+  const ui = new RevisionUI(c, {
+    floorSwitcher: true,
+    batchReview: true,
+    cleanup: true,
+    includeUserMessages: true,
+    bodyPresets: true,
+  });
   activeUI = ui;
 
   ui.dialog.addEventListener('cancel', e => e.preventDefault());
   const { modal: exportModal, openExport } = setupExportModal(ui);
   ui.exportRules = openExport;
 
-  for (const dialog of [ui.dialog, ui.ruleModal, ui.groupModal, ui.importModal, ui.scopeModal, ui.sourceModal, exportModal]) {
+  for (const dialog of [ui.dialog, ui.ruleModal, ui.groupModal, ui.importModal, ui.scopeModal, ui.sourceModal, ui.presetModal, exportModal]) {
     useNonModalDialog(dialog);
   }
 
@@ -564,14 +589,14 @@ export async function initStarfall() {
     (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth < 50) ||
     (typeof globalThis.innerHeight === 'number' && globalThis.innerHeight < 50)
   );
-  const hasOpenSubmodal = () => Boolean(ui.ruleModal?.open || ui.groupModal?.open || ui.importModal?.open || ui.scopeModal?.open || ui.sourceModal?.open || exportModal?.open);
-  ui.isMainOpen = () => !isCollapsed() && Boolean(ui.edit || ui.screen !== 'review' || hasOpenSubmodal());
+  const hasOpenSubmodal = () => Boolean(ui.ruleModal?.open || ui.groupModal?.open || ui.importModal?.open || ui.scopeModal?.open || ui.sourceModal?.open || ui.presetModal?.open || exportModal?.open);
+  ui.isMainOpen = () => !isCollapsed() && Boolean(ui.edit || ui.screen !== 'review' || ui.reviewMode !== 'single' || hasOpenSubmodal());
 
   const originalOpenDetected = ui.openDetected.bind(ui);
   ui.openDetected = async round => {
     if (ui.c.settings().enabled === false) return false;
     let shown;
-    if (isCollapsed() && ui.screen === 'review' && !ui.edit && !hasOpenSubmodal()) {
+    if (isCollapsed() && ui.screen === 'review' && ui.reviewMode === 'single' && !ui.edit && !hasOpenSubmodal()) {
       await ui.open(undefined, { force: false, round });
       shown = true;
     } else {
@@ -583,11 +608,10 @@ export async function initStarfall() {
     return shown;
   };
 
-  const floorBar = attachFloorBar(ui, host);
   const originalRender = ui.render.bind(ui);
   ui.render = () => {
     originalRender();
-    floorBar.refresh();
+    injectSyncNavButton(ui);
     if (!ui.isMainOpen() && ui.screen === 'review') ui.onMainClosed?.();
   };
 
@@ -601,15 +625,44 @@ export async function initStarfall() {
       ui.run(() => openExport());
       return;
     }
+    if (action === 'sf-sync') {
+      e.preventDefault();
+      e.stopPropagation();
+      ui.run(async () => {
+        const prev = ui.targetFloor();
+        await host.syncChat();
+        if (ui.batchSession) ui.batchSession.snapshotDirty = true;
+        if (ui.cleanupSession) ui.cleanupSession.snapshotDirty = true;
+        if (ui.reviewMode === 'single') {
+          const includeUser = c.includeUserFor('single');
+          const prevOk = prev !== null && prev >= 0 && c.isInspectableMessage(host.context.chat[prev], { mode: 'single', includeUser });
+          const target = prevOk ? prev : c.latestEligibleMessage('single', { allowUndoable: true });
+          await ui.open(target >= 0 ? target : undefined, { force: false });
+        } else {
+          ui.render();
+        }
+        ui.say('已同步星落最新对话。');
+      });
+      return;
+    }
+    if (action === 'switch-mode' && (btn.dataset.mode === 'batch' || btn.dataset.mode === 'cleanup')) {
+      if (ui.reviewMode !== btn.dataset.mode) {
+        if (ui.batchSession) ui.batchSession.snapshotDirty = true;
+        if (ui.cleanupSession) ui.cleanupSession.snapshotDirty = true;
+        host.syncChat().catch(() => { });
+      }
+      return;
+    }
     if (action === 'scan' || action === 'scan-latest') {
       e.preventDefault();
       e.stopPropagation();
       ui.run(async () => {
         await host.syncChat();
+        const includeUser = c.includeUserFor('single');
         if (action === 'scan-latest') {
-          const latest = c.latestReply();
-          if (latest < 0) throw new Error('当前没有可检测的 AI 回复。');
-          ui.panelTarget = c.captureTarget(latest);
+          const latest = c.latestEligibleMessage('single');
+          if (latest < 0) throw new Error(includeUser ? '当前没有可检测的消息。' : '当前没有可检测的 AI 回复。');
+          ui.panelTarget = c.captureTarget(latest, { includeUser });
           ui.panelRoundId = null;
         } else {
           if (!ui.panelTarget) throw new Error('本次面板没有可重新检测的楼层。');
@@ -645,13 +698,14 @@ export async function initStarfall() {
   for (const key of ['CHARACTER_MESSAGE_RENDERED', 'MESSAGE_RECEIVED', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'MESSAGE_SWIPED', 'MESSAGE_UPDATED', 'MESSAGE_DELETED']) {
     enqueueEvent(key, async (ev, ...args) => {
       await host.syncChat();
+      if (ui.batchSession) ui.batchSession.snapshotDirty = true;
+      if (ui.cleanupSession) ui.cleanupSession.snapshotDirty = true;
       let mappedArgs = args;
       if (['CHARACTER_MESSAGE_RENDERED', 'MESSAGE_RECEIVED', 'MESSAGE_SWIPED'].includes(key) && args[0] === undefined) {
         const latest = c.latestReply();
         if (latest >= 0) mappedArgs = [latest];
       }
       await host.context.eventSource.emit(ev, ...mappedArgs);
-      if (ui.dialog.open && ui.screen === 'review') floorBar.refresh();
     });
   }
 

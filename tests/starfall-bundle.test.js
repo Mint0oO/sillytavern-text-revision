@@ -381,6 +381,7 @@ test('starfall bundle builds, parses cleanly, and executes end-to-end in mock St
   const jsonPayload = JSON.parse(fs.readFileSync(built.jsonOut, 'utf8'));
   assert.equal(jsonPayload.type, 'script');
   assert.equal(jsonPayload.enabled, true);
+  assert.match(jsonPayload.info, /v0\.9\.70/);
   assert.deepEqual(jsonPayload.button.buttons, []);
   assert.equal(jsonPayload.content, bundleCode);
   assert.doesNotThrow(() => new Function(bundleCode));
@@ -466,7 +467,7 @@ test('starfall bundle builds, parses cleanly, and executes end-to-end in mock St
         const target = starfallMessages.find(m => (item.db_id && m.db_id === item.db_id) || m.message_id === item.message_id);
         if (target) {
           target.message = item.message;
-          target.swipes[target.swipe_id] = item.message;
+          if (Array.isArray(target.swipes)) target.swipes[target.swipe_id] = item.message;
         }
       }
       return true;
@@ -592,13 +593,20 @@ test('starfall bundle builds, parses cleanly, and executes end-to-end in mock St
   assert.equal(inst.ui.panelRound()?.messageId, 2);
   assert.ok(toasts.some(t => t.type === 'info' && /检测到/.test(t.text)));
 
-  // Starfall must keep only its own .tr-sf-bar and expose NO duplicate floor switcher or batch review entry.
-  assert.equal(inst.ui.dialog.querySelectorAll('.tr-sf-bar').length, 1);
-  assert.equal(inst.ui.dialog.querySelector('.tr-floor-trigger'), null);
-  assert.equal(inst.ui.dialog.querySelector('.tr-mode-trigger'), null);
-  assert.equal(inst.ui.dialog.querySelector('[data-action="batch-scan"]'), null);
+  // Starfall v0.9.70 exposes full parity: floating floor wheel, 3-mode switcher, header sync button, NO legacy .tr-sf-bar.
+  assert.equal(inst.ui.dialog.querySelector('.tr-sf-bar'), null);
+  assert.ok(inst.ui.dialog.querySelector('.tr-floor-trigger'));
+  assert.ok(inst.ui.dialog.querySelector('.tr-mode-trigger'));
+  assert.ok(inst.ui.dialog.querySelector('.tr-sf-sync-nav'));
+  assert.deepEqual({ ...inst.ui.capabilities }, {
+    floorSwitcher: true,
+    batchReview: true,
+    cleanup: true,
+    includeUserMessages: true,
+    bodyPresets: true,
+  });
 
-  // Switching floors via .tr-sf-floor or clicking .tr-sf-sync must reuse an auto-applied round instead of wiping rows and undo.
+  // Sync button must reuse an auto-applied round instead of wiping rows and undo.
   sandbox.innerWidth = 900;
   inst.controller.settings().rules.push({
     id: 'auto_spine',
@@ -627,19 +635,86 @@ test('starfall bundle builds, parses cleanly, and executes end-to-end in mock St
   await new Promise(resolve => setTimeout(resolve, 350));
   assert.equal(starfallMessages[3].message, '她发凉。');
 
-  const sfSelect = inst.ui.dialog.querySelector('.tr-sf-floor');
-  const sfSync = inst.ui.dialog.querySelector('.tr-sf-sync');
-  assert.ok(sfSelect && sfSync);
-  sfSelect.value = '3';
-  sfSelect.dispatchEvent({ type: 'change', target: sfSelect });
-  await new Promise(resolve => setTimeout(resolve, 50));
+  // Switching floors via floor switcher API (backing the wheel) must reuse an auto-applied round instead of wiping rows and undo.
+  await inst.ui.switchReviewFloor(3);
   assert.equal(inst.ui.panelRound()?.messageId, 3);
   assert.equal(inst.ui.panelRound()?.groups.length, 1, 'Selecting auto-applied floor must preserve applied row');
   assert.ok(inst.ui.panelRound()?.undo, 'Selecting auto-applied floor must preserve undo state');
 
+  const sfSync = inst.ui.dialog.querySelector('.tr-sf-sync-nav');
+  assert.ok(sfSync);
   sfSync.click();
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(inst.ui.panelRound()?.messageId, 3);
   assert.equal(inst.ui.panelRound()?.groups.length, 1, 'Sync button must preserve applied row');
   assert.ok(inst.ui.panelRound()?.undo, 'Sync button must preserve undo state');
+
+  // Verify body presets via in-panel presetModal (NO window.prompt).
+  rulesBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(inst.ui.dialog.querySelector('.tr-preset-trigger'), 'Rules toolbar should expose preset trigger');
+  assert.ok(inst.ui.presetModal, 'In-panel presetModal should exist');
+  const origPresetId = inst.controller.settings().activeBodyPresetId;
+  inst.ui.presetModalMode = 'duplicate';
+  inst.ui.presetModal.querySelector('.tr-modal-body').innerHTML = '<form id="tr-preset-form"><input id="tr-preset-name" value="星落副本"></form>';
+  inst.ui.presetModal.showModal();
+  inst.ui.submit({ target: { id: 'tr-preset-form' } });
+  assert.notEqual(inst.controller.settings().activeBodyPresetId, origPresetId);
+  assert.equal(inst.controller.settings().activeBodyPresetName, '星落副本');
+
+  // Verify tag cleanup across AI <thinking> and user （…） without fabricating swipes.
+  starfallMessages.push({
+    db_id: 105,
+    message_id: 4,
+    role: 'user',
+    message: '（提醒：慢点）继续写吧。',
+  });
+  starfallMessages.push({
+    db_id: 106,
+    message_id: 5,
+    role: 'assistant',
+    message: '<thinking>星落推理</thinking>\n\n她笑着点了点头（轻声）。',
+    swipe_id: 0,
+    swipes: ['<thinking>星落推理</thinking>\n\n她笑着点了点头（轻声）。'],
+  });
+  await inst.host.syncChat();
+  assert.equal(Object.hasOwn(inst.host.context.chat[4], 'swipes'), false, 'syncChat must NOT fabricate swipes on user message');
+  inst.controller.settings().includeUserMessages.cleanup = true;
+  inst.controller.settings().cleanup = {
+    initialized: true,
+    exclusionSelections: { '["<thinking>","</thinking>"]': { enabled: true, role: 'assistant' } },
+    customRules: [{ id: 'sf-paren', start: '（', end: '）', enabled: true, role: 'user' }],
+  };
+  await inst.ui.click({ target: { closest: sel => sel === 'button' ? { dataset: { screen: 'review' }, disabled: false, type: 'button' } : null } });
+  inst.ui.reviewMode = 'cleanup';
+  inst.ui.render();
+  assert.equal(inst.ui.cleanupSession.snapshot.floors.length, 6);
+  const cleanupBtn = inst.ui.dialog.querySelector('[data-action="cleanup-scan"]');
+  assert.ok(cleanupBtn);
+  cleanupBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const applyCleanupBtn = inst.ui.dialog.querySelector('[data-action="cleanup-apply"]');
+  assert.ok(applyCleanupBtn);
+  applyCleanupBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(starfallMessages[4].message, '继续写吧。');
+  assert.equal(starfallMessages[5].message, '她笑着点了点头（轻声）。');
+  assert.ok(inst.controller.undoCleanup, 'Cleanup undo should be ready after Starfall commit');
+
+  await inst.controller.commitCleanup(null, { undo: true });
+  assert.equal(starfallMessages[4].message, '（提醒：慢点）继续写吧。');
+  assert.equal(starfallMessages[5].message, '<thinking>星落推理</thinking>\n\n她笑着点了点头（轻声）。');
+
+  // Verify batch review scan + multi-message commit + undo in mock Starfall runtime.
+  inst.ui.reviewMode = 'batch';
+  inst.ui.batchSession.snapshotDirty = true;
+  inst.ui.render();
+  const batchScanBtn = inst.ui.dialog.querySelector('[data-action="batch-scan"]');
+  assert.ok(batchScanBtn);
+  batchScanBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(inst.ui.batchSession.phase, 'review');
+  assert.ok(inst.ui.batchSession.scan.matchedCount >= 1);
+  const batchApplyRes = await inst.controller.commitBatch(inst.ui.batchSession.scan);
+  assert.ok(batchApplyRes.changed >= 1);
 });

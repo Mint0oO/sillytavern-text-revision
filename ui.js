@@ -147,6 +147,12 @@ export class RevisionUI {
       onClose: () => { this.sourceDraft = null; },
       onCancel: e => { e.preventDefault(); this.run(() => this.closeSourceModal()); },
     });
+    this.presetModalMode = null;
+    this.presetModal = createSubmodal(this.dialog, {
+      id: 'tr-preset-modal', title: '规则预设', closeLabel: '关闭规则预设', closeAction: 'cancel-preset', onEvent,
+      onClose: () => { this.presetModalMode = null; },
+      onCancel: e => { e.preventDefault(); this.presetModal.close(); },
+    });
 
     this.launcher = createLauncher({ onOpen: () => this.run(() => this.open()) });
 
@@ -925,6 +931,7 @@ export class RevisionUI {
     if (data.action === 'cancel-import') { this.importModal.close(); return; }
     if (data.action === 'cancel-scope') { this.scopeModal.close(); return; }
     if (data.action === 'cancel-source' && this.sourceModal?.open) { this.closeSourceModal(); return; }
+    if (data.action === 'cancel-preset' && this.presetModal?.open) { this.presetModal.close(); return; }
     if ((this.c.busy || this.characterBusy) && !data.screen) return;
 
     if (data.action === 'toggle-floor-menu' && this.capabilities?.floorSwitcher) {

@@ -269,6 +269,20 @@ function assertPresetSwitchAllowed(ui) {
   return true;
 }
 
+export function openPresetModal(ui, mode) {
+  const s = ui.c.settings();
+  ensureBodyPresets(s);
+  ui.presetModalMode = mode;
+  const title = mode === 'create' ? '新建预设' : mode === 'duplicate' ? '复制当前预设' : '重命名预设';
+  const defaultValue = mode === 'create' ? '新预设' : mode === 'duplicate' ? `${s.activeBodyPresetName} 副本` : s.activeBodyPresetName;
+  ui.presetModal.querySelector('h3').textContent = title;
+  ui.presetModal.querySelector('.tr-modal-body').innerHTML = `<form id="tr-preset-form" class="tr-rule-editor"><label class="tr-field">预设名称<input id="tr-preset-name" required maxlength="40" value="${esc(defaultValue)}" autocomplete="off"></label><div class="tr-form-actions">${button('取消', 'data-action="cancel-preset"')}<button type="submit" class="tr-primary">确定</button></div></form>`;
+  if (!ui.presetModal.open) ui.presetModal.showModal();
+  const input = ui.presetModal.querySelector('#tr-preset-name');
+  input?.focus?.({ preventScroll: true });
+  input?.select?.();
+}
+
 export async function handleRulesClick(ui, data, b) {
   if (data.action === 'switch-body-preset' && data.presetId) {
     if (!assertPresetSwitchAllowed(ui)) return true;
@@ -281,32 +295,16 @@ export async function handleRulesClick(ui, data, b) {
   }
   if (data.action === 'create-body-preset') {
     if (!assertPresetSwitchAllowed(ui)) return true;
-    const name = globalThis.prompt?.('输入新预设名称：', '新预设');
-    if (name === null || name === undefined) return true;
-    const s = ui.c.settings();
-    createBodyPreset(s, name);
-    afterBodyPresetChanged(ui, `已创建并切换到预设「${s.activeBodyPresetName}」。`);
+    openPresetModal(ui, 'create');
     return true;
   }
   if (data.action === 'duplicate-body-preset') {
     if (!assertPresetSwitchAllowed(ui)) return true;
-    const s = ui.c.settings();
-    ensureBodyPresets(s);
-    const name = globalThis.prompt?.('输入副本预设名称：', `${s.activeBodyPresetName} 副本`);
-    if (name === null || name === undefined) return true;
-    duplicateBodyPreset(s, name);
-    afterBodyPresetChanged(ui, `已复制并切换到预设「${s.activeBodyPresetName}」。`);
+    openPresetModal(ui, 'duplicate');
     return true;
   }
   if (data.action === 'rename-body-preset') {
-    const s = ui.c.settings();
-    ensureBodyPresets(s);
-    const name = globalThis.prompt?.('输入新的预设名称：', s.activeBodyPresetName);
-    if (name === null || name === undefined) return true;
-    renameBodyPreset(s, s.activeBodyPresetId, name);
-    ui.c.saveSettings();
-    ui.render();
-    ui.say(`预设已重命名为「${s.activeBodyPresetName}」。`);
+    openPresetModal(ui, 'rename');
     return true;
   }
   if (data.action === 'delete-body-preset') {
@@ -503,6 +501,28 @@ export async function handleRulesChange(ui, el, event) {
 }
 
 export function handleRulesSubmit(ui, form) {
+  if (form.id === 'tr-preset-form') {
+    const mode = ui.presetModalMode;
+    const rawName = ui.presetModal?.querySelector?.('#tr-preset-name')?.value ?? '';
+    const s = ui.c.settings();
+    ensureBodyPresets(s);
+    if (mode === 'create') {
+      createBodyPreset(s, rawName);
+      ui.presetModal.close();
+      afterBodyPresetChanged(ui, `已创建并切换到预设「${s.activeBodyPresetName}」。`);
+    } else if (mode === 'duplicate') {
+      duplicateBodyPreset(s, rawName);
+      ui.presetModal.close();
+      afterBodyPresetChanged(ui, `已复制并切换到预设「${s.activeBodyPresetName}」。`);
+    } else if (mode === 'rename') {
+      renameBodyPreset(s, s.activeBodyPresetId, rawName);
+      ui.presetModal.close();
+      ui.c.saveSettings();
+      ui.render();
+      ui.say(`预设已重命名为「${s.activeBodyPresetName}」。`);
+    }
+    return true;
+  }
   if (form.id === 'tr-group-form') {
     const store = ruleStore(ui, ui.ruleScope ?? activeRuleScope(ui));
     const name = ui.groupModal.querySelector('#tr-group-name')?.value.trim();
