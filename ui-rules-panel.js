@@ -129,7 +129,7 @@ export async function openRuleImport(ui, file) {
   ui.ruleImportMeta = { scope: lockedScope, presetId: lockedPresetId };
   ui.ruleImport = imported;
   const mode = store.showExecution ? (imported.ruleExecution === 'auto' ? '自动应用' : '人工审查') : '人工审查';
-  const examples = imported.rules.slice(0, 5).map(rule => `<li>${esc(rule.find)}</li>`).join('');
+  const examples = imported.rules.slice(0, 5).map(rule => `<li>${esc(rule.name || rule.find)}</li>`).join('');
   const migration = imported.priorityMigration.length > 1 ? `<div class="tr-save-pending">旧规则中的 ${imported.priorityMigration.join('、')} 等数字优先级会归为“高”，不同旧数字之间的顺序可能变化。受影响规则：${imported.priorityMigrationRules.slice(0, 5).map(rule => esc(rule.find)).join('、')}${imported.priorityMigrationRules.length > 5 ? `等 ${imported.priorityMigrationRules.length} 条` : ''}。导入后可逐条调整。</div>` : '';
   const scopeHint = store.showExecution
     ? '追加：保留现有规则、分组开关和当前处理方式，同名分组会合并，跳过重复规则。<br>替换全部：清除现有规则和分组，并采用文件中的处理方式。'
@@ -171,7 +171,9 @@ export function openRuleModal(ui, ruleId = 'new') {
   if (!ui.ruleDrafts.has(ruleId)) ui.ruleDrafts.set(ruleId, createRuleDraft(store.rules.find(r => r.id === ruleId)));
   const draft = ui.ruleDrafts.get(ruleId);
   ui.ruleOriginal = JSON.stringify(draft);
-  ui.ruleModal.querySelector('h3').textContent = ruleId === 'new' ? '新建规则' : '编辑规则';
+  const prefix = ruleId === 'new' ? '新建' : '编辑';
+  const nameValue = draft.name ?? '';
+  ui.ruleModal.querySelector('h3').innerHTML = `<span class="tr-rule-modal-prefix">${prefix}</span><span class="tr-rule-name-wrap"><span class="tr-rule-name-sizer" aria-hidden="true">${esc(nameValue || '规则')}</span><input id="tr-rule-name" class="tr-rule-name-input" type="text" data-rule-field="name" maxlength="60" value="${esc(nameValue)}" placeholder="规则" aria-label="规则名称" title="点击修改规则名称" autocomplete="off" spellcheck="false"></span>`;
   ui.ruleModal.querySelector('.tr-modal-body').innerHTML = renderRuleForm(draft, { canDelete: ruleId !== 'new', groups: store.groups, showExecution: store.showExecution });
   if (!ui.ruleModal.open) ui.ruleModal.showModal();
   // Do not summon the phone keyboard just by opening an existing rule.
@@ -196,7 +198,7 @@ export function openGroupModal(ui, groupId = null) {
     ? `<label class="tr-field">处理方式<span class="tr-setting-select"><select id="tr-group-execution"><option value="inherit" ${execution === 'inherit' ? 'selected' : ''}>跟随全局</option><option value="auto" ${execution === 'auto' ? 'selected' : ''}>自动应用</option><option value="review" ${execution === 'review' ? 'selected' : ''}>人工审查</option></select><svg class="tr-select-arrow" viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d="m2 4 4 4 4-4"/></svg></span></label>`
     : '';
   ui.groupModal.querySelector('h3').textContent = group ? '编辑分组' : '新建分组';
-  ui.groupModal.querySelector('.tr-modal-body').innerHTML = `<form id="tr-group-form" class="tr-rule-editor"><label class="tr-field">分组名称<input id="tr-group-name" required maxlength="40" value="${esc(group?.name ?? '')}" autocomplete="off"></label>${executionControl}<div class="tr-form-actions">${button('取消', 'data-action="cancel-group"')}<button type="submit" class="tr-primary">保存分组</button></div></form>`;
+  ui.groupModal.querySelector('.tr-modal-body').innerHTML = `<form id="tr-group-form" class="tr-rule-editor" novalidate><label class="tr-field">分组名称<input id="tr-group-name" required maxlength="40" value="${esc(group?.name ?? '')}" autocomplete="off"></label>${executionControl}<div class="tr-form-actions">${button('取消', 'data-action="cancel-group"')}<button type="button" class="tr-primary" data-action="save-group">保存分组</button></div></form>`;
   if (!ui.groupModal.open) ui.groupModal.showModal();
   ui.groupModal.querySelector('#tr-group-name')?.focus({ preventScroll: true });
 }
@@ -276,7 +278,7 @@ export function openPresetModal(ui, mode) {
   const title = mode === 'create' ? '新建预设' : mode === 'duplicate' ? '复制当前预设' : '重命名预设';
   const defaultValue = mode === 'create' ? '新预设' : mode === 'duplicate' ? `${s.activeBodyPresetName} 副本` : s.activeBodyPresetName;
   ui.presetModal.querySelector('h3').textContent = title;
-  ui.presetModal.querySelector('.tr-modal-body').innerHTML = `<form id="tr-preset-form" class="tr-rule-editor"><label class="tr-field">预设名称<input id="tr-preset-name" required maxlength="40" value="${esc(defaultValue)}" autocomplete="off"></label><div class="tr-form-actions">${button('取消', 'data-action="cancel-preset"')}<button type="submit" class="tr-primary">确定</button></div></form>`;
+  ui.presetModal.querySelector('.tr-modal-body').innerHTML = `<form id="tr-preset-form" class="tr-rule-editor" novalidate><label class="tr-field">预设名称<input id="tr-preset-name" required maxlength="40" value="${esc(defaultValue)}" autocomplete="off"></label><div class="tr-form-actions">${button('取消', 'data-action="cancel-preset"')}<button type="button" class="tr-primary" data-action="save-preset">确定</button></div></form>`;
   if (!ui.presetModal.open) ui.presetModal.showModal();
   const input = ui.presetModal.querySelector('#tr-preset-name');
   input?.focus?.({ preventScroll: true });
@@ -406,6 +408,9 @@ export async function handleRulesClick(ui, data, b) {
       if (ui.ruleModal.open) ui.closeRuleModal();
       else { ui.ruleDrafts.delete(ui.ruleId); ui.ruleId = null; ui.render(); }
       return true;
+    case 'save-rule': handleRulesSubmit(ui, { id: 'tr-rule-form' }); return true;
+    case 'save-group': handleRulesSubmit(ui, { id: 'tr-group-form' }); return true;
+    case 'save-preset': handleRulesSubmit(ui, { id: 'tr-preset-form' }); return true;
     case 'delete-current-rule': {
       const store = ruleStore(ui, ui.ruleScope ?? activeRuleScope(ui));
       const rule = store.rules.find(r => r.id === ui.ruleId);
@@ -432,6 +437,10 @@ export function handleRulesInput(ui, el, event) {
   }
   if (el.dataset.ruleField) {
     ui.ruleDrafts.get(ui.ruleId)[el.dataset.ruleField] = el.type === 'checkbox' ? el.checked : el.value;
+    if (el.dataset.ruleField === 'name') {
+      const sizer = ui.ruleModal?.querySelector?.('.tr-rule-name-sizer');
+      if (sizer) sizer.textContent = el.value || '规则';
+    }
     const preview = ui.dialog.querySelector('#tr-rule-preview');
     if (preview) preview.textContent = '';
     return true;
@@ -540,7 +549,7 @@ export function handleRulesSubmit(ui, form) {
   const rule = draftRule(ui);
   if (rule.groupId && !store.groups.some(group => group.id === rule.groupId)) throw new Error('所属分组已不存在，请重新选择。');
   const rules = store.rules;
-  const signature = r => { const { id, enabled, ...content } = validateRule(r); return JSON.stringify(content); };
+  const signature = r => { const { id, enabled, name, ...content } = validateRule(r); return JSON.stringify(content); };
   if (rules.some(r => r.id !== rule.id && signature(r) === signature(rule))) throw new Error('已经有完全相同的规则。');
   if (old) rules.splice(rules.indexOf(old), 1, rule);
   else { if (rules.length >= 200) throw new Error('最多保存 200 条规则。'); rules.push(rule); }

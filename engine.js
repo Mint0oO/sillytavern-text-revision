@@ -38,6 +38,8 @@ export function parseRuleValues(text) {
 
 export function validateRule(rule) {
   if (rule?.kind !== 'regex') throw new Error('旧版字词或占位模板规则已停用；请导出备份并改写为正则规则。');
+  const name = String(rule.name ?? '').trim();
+  if (name.length > 60) throw new Error('规则名称最多 60 字。');
   const find = String(rule.find ?? '').trim();
   if (!find || find.length > 8000) throw new Error('查找内容不能为空；正则最多 8000 字。');
   parseRegexes(find, rule.editorVersion === 1);
@@ -52,7 +54,7 @@ export function validateRule(rule) {
   const level = priorityLevel(rule);
   const groupId = rule.groupId == null || rule.groupId === '' ? null : String(rule.groupId);
   if (groupId && groupId.length > 80) throw new Error('规则所属分组编号过长。');
-  return { id: String(rule.id || newId()), find, kind: 'regex', values, remove, action, enabled: rule.enabled !== false,
+  return { id: String(rule.id || newId()), ...(name ? { name } : {}), find, kind: 'regex', values, remove, action, enabled: rule.enabled !== false,
     editorVersion: 1, replacementMode: rule.replacementMode === 'text' ? 'text' : 'candidates',
     execution: rule.execution === 'inherit' ? 'inherit' : rule.execution === 'auto' && action !== 'review' ? 'auto' : 'review',
     priorityLevel: level, groupId };

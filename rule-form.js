@@ -10,11 +10,11 @@ export function renderRuleForm(draft, { canDelete = false, groups = [], showExec
   const executionField = showExecution
     ? choiceField('execution', '处理方式', [{ value: 'inherit', label: '跟随分组 / 全局' }, { value: 'auto', label: '自动应用' }, { value: 'review', label: '人工审查' }], draft.execution ?? 'inherit', 'tr-rule-choice-wide')
     : '';
-  return `<form id="tr-rule-form" class="tr-rule-editor">
+  return `<form id="tr-rule-form" class="tr-rule-editor" novalidate>
     <label class="tr-field"><span class="tr-field-heading"><span>查找</span><span class="tr-meta">英文逗号或换行分项；每项可用正则</span></span><textarea id="tr-find" data-rule-field="find" required maxlength="8000" rows="2" spellcheck="false" autocapitalize="off" autocorrect="off">${esc(draft.find)}</textarea></label>
     <label class="tr-field"><span class="tr-field-heading"><span>替换为</span><span class="tr-meta">一行一个，或用英文逗号分隔；多个会随机选择</span></span><textarea data-rule-field="valuesText" rows="2" maxlength="100000" spellcheck="false" placeholder="留空为删除">${esc(draft.valuesText)}</textarea></label>
     <div class="tr-rule-options">${choiceField('priorityLevel', '优先级', [{ value: 1, label: '高' }, { value: 2, label: '中' }, { value: 3, label: '低' }], draft.priorityLevel)}${choiceField('groupId', '所属分组', [{ value: '', label: '未分组' }, ...groups.map(group => ({ value: group.id, label: group.name }))], draft.groupId)}${executionField}</div>
     <details><summary>试一下</summary><textarea data-rule-field="sample" aria-label="测试文字" maxlength="8000" placeholder="输入一段文字，看看这条规则会改成什么。">${esc(draft.sample ?? '')}</textarea><button type="button" data-action="preview-rule">查看修改结果</button><div id="tr-rule-preview" aria-live="polite"></div></details>
-    <div class="tr-form-actions tr-rule-form-actions">${deleteButton}<button type="submit" class="tr-primary">保存规则</button></div>
+    <div class="tr-form-actions tr-rule-form-actions">${deleteButton}<button type="button" class="tr-primary" data-action="save-rule">保存规则</button></div>
   </form>`;
 }

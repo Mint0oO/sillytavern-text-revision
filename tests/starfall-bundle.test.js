@@ -381,7 +381,7 @@ test('starfall bundle builds, parses cleanly, and executes end-to-end in mock St
   const jsonPayload = JSON.parse(fs.readFileSync(built.jsonOut, 'utf8'));
   assert.equal(jsonPayload.type, 'script');
   assert.equal(jsonPayload.enabled, true);
-  assert.match(jsonPayload.info, /v0\.9\.70/);
+  assert.equal(jsonPayload.info, `词句修订 v${built.version}（星落·酒馆助手适配版）`);
   assert.deepEqual(jsonPayload.button.buttons, []);
   assert.equal(jsonPayload.content, bundleCode);
   assert.doesNotThrow(() => new Function(bundleCode));
@@ -717,4 +717,804 @@ test('starfall bundle builds, parses cleanly, and executes end-to-end in mock St
   assert.ok(inst.ui.batchSession.scan.matchedCount >= 1);
   const batchApplyRes = await inst.controller.commitBatch(inst.ui.batchSession.scan);
   assert.ok(batchApplyRes.changed >= 1);
+});
+
+test('starfall button-click saving works without native form submit, shows inline modal errors, and clears stale status on re-detect', async () => {
+  const built = buildStarfall();
+  const bundleCode = fs.readFileSync(built.jsOut, 'utf8');
+  const doc = createDomStub();
+  const storageMap = new Map();
+  let flushCount = 0;
+  const starfallMessages = [
+    { db_id: 201, message_id: 0, role: 'assistant', message: '他极其紧张。', swipe_id: 0, swipes: ['他极其紧张。'] },
+  ];
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    WeakMap,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    BigInt,
+    AbortController,
+    URL,
+    Blob,
+    CSS: { escape: String },
+    structuredClone,
+    innerWidth: 900,
+    innerHeight: 700,
+    screen: { width: 900, height: 700 },
+    document: doc,
+    matchMedia: () => ({ matches: false }),
+    localStorage: {
+      getItem: k => (storageMap.has(String(k)) ? storageMap.get(String(k)) : null),
+      setItem: (k, v) => storageMap.set(String(k), String(v)),
+      removeItem: k => storageMap.delete(String(k)),
+      __starfallFlush: async () => { flushCount++; },
+    },
+    confirm: () => true,
+    tavern_events: {
+      CHAT_CHANGED: 'CHAT_CHANGED',
+      CHAT_LOADED: 'CHAT_LOADED',
+      GENERATION_STARTED: 'GENERATION_STARTED',
+      GENERATION_STOPPED: 'GENERATION_STOPPED',
+      GENERATION_ENDED: 'GENERATION_ENDED',
+      CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+      MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      MESSAGE_EDITED: 'MESSAGE_EDITED',
+      MESSAGE_UPDATED: 'MESSAGE_UPDATED',
+      MESSAGE_DELETED: 'MESSAGE_DELETED',
+    },
+    SillyTavern: {
+      chatId: '99',
+      getCurrentChatId: () => '99',
+      getContext: () => ({ name1: '顾衍', name2: '沈青', chatId: '99', characters: [{ name: '沈青', avatar: '' }] }),
+    },
+    getLastMessageId: async () => starfallMessages.length - 1,
+    getChatMessagesAsync: async range => {
+      if (range === '0' || range === 0) return [structuredClone(starfallMessages[0])];
+      return structuredClone(starfallMessages);
+    },
+    setChatMessages: async updates => {
+      for (const item of updates) {
+        const target = starfallMessages.find(m => (item.db_id && m.db_id === item.db_id) || m.message_id === item.message_id);
+        if (target) {
+          target.message = item.message;
+          if (Array.isArray(target.swipes)) target.swipes[target.swipe_id] = item.message;
+        }
+      }
+      return true;
+    },
+    eventOn: () => {},
+    toast: () => {},
+    replaceScriptButtons: () => {},
+    addEventListener: () => {},
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  const inst = sandbox.__TR_STARFALL_INSTANCE__;
+  assert.ok(inst);
+
+  // Stale status error should clear when clicking 重新检测.
+  inst.ui.say('正文或回复版本已变化，请重新检测，避免覆盖你的修改。', true);
+  assert.match(inst.ui.dialog.querySelector('.tr-status').textContent, /正文或回复版本已变化/);
+  const scanBtn = inst.ui.dialog.querySelector('[data-action="scan"]');
+  assert.ok(scanBtn);
+  scanBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(inst.ui.dialog.querySelector('.tr-status').textContent, '');
+
+  // Switch to rules screen.
+  inst.ui.dialog.querySelector('[data-screen="rules"]').click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const flushesBefore = flushCount;
+
+  // 1) Create a new rule using button click (no form submit event), including validation error banner check.
+  inst.ui.openRuleModal('new');
+  const saveRuleBtn = inst.ui.ruleModal.querySelector('[data-action="save-rule"]');
+  assert.ok(saveRuleBtn, 'save-rule button should exist');
+  assert.equal(saveRuleBtn.type, 'button', 'save-rule must be type=button for sandboxed iframes');
+
+  // Empty find triggers validation error rendered inside ruleModal.
+  saveRuleBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const modalErr = inst.ui.ruleModal.querySelector('.tr-modal-error');
+  assert.ok(modalErr && modalErr.textContent.length > 0, 'Validation error should appear inside open ruleModal');
+
+  // Typing clears modal error, then clicking save-rule saves & flushes immediately.
+  const findInput = inst.ui.ruleModal.querySelector('#tr-find');
+  findInput.value = '不由自主';
+  findInput.dispatchEvent({ type: 'input', target: findInput });
+  assert.equal(inst.ui.ruleModal.querySelector('.tr-modal-error'), null, 'Typing inside modal should clear .tr-modal-error');
+  saveRuleBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(inst.ui.ruleModal.open, false);
+  assert.ok(inst.controller.settings().rules.some(r => r.find === '不由自主'));
+  assert.ok(JSON.parse(storageMap.get('tr_sf_settings_v1')).rules.some(r => r.find === '不由自主'));
+  assert.ok(flushCount > flushesBefore, 'Saving a rule should trigger leading flush immediately');
+
+  // 2) Edit an existing rule via save-rule button click (including inline rule naming).
+  const created = inst.controller.settings().rules.find(r => r.find === '不由自主');
+  inst.ui.openRuleModal(created.id);
+  const nameInput = inst.ui.ruleModal.querySelector('#tr-rule-name');
+  const nameSizer = inst.ui.ruleModal.querySelector('.tr-rule-name-sizer');
+  assert.ok(nameInput && nameSizer, 'inline rule name input and sizer should exist in ruleModal header');
+  assert.equal(nameSizer.textContent, '规则');
+  nameInput.value = '123';
+  nameInput.dispatchEvent({ type: 'input', target: nameInput });
+  assert.equal(nameSizer.textContent, '123');
+  const editFind = inst.ui.ruleModal.querySelector('#tr-find');
+  editFind.value = '情不自禁';
+  editFind.dispatchEvent({ type: 'input', target: editFind });
+  inst.ui.ruleModal.querySelector('[data-action="save-rule"]').click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(inst.ui.ruleModal.open, false);
+  assert.ok(inst.controller.settings().rules.some(r => r.id === created.id && r.find === '情不自禁' && r.name === '123'));
+  assert.ok(JSON.parse(storageMap.get('tr_sf_settings_v1')).rules.some(r => r.id === created.id && r.find === '情不自禁' && r.name === '123'));
+  assert.match(inst.ui.dialog.querySelector('.tr-rules-list').innerHTML, /123中 · 删除/);
+
+  // Clearing the name restores default '规则' sizer and regex summary display.
+  inst.ui.openRuleModal(created.id);
+  const nameInputClear = inst.ui.ruleModal.querySelector('#tr-rule-name');
+  const nameSizerClear = inst.ui.ruleModal.querySelector('.tr-rule-name-sizer');
+  assert.equal(nameInputClear.value, '123');
+  assert.equal(nameSizerClear.textContent, '123');
+  nameInputClear.value = '';
+  nameInputClear.dispatchEvent({ type: 'input', target: nameInputClear });
+  assert.equal(nameSizerClear.textContent, '规则');
+  inst.ui.ruleModal.querySelector('[data-action="save-rule"]').click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(inst.ui.ruleModal.open, false);
+  assert.equal(Object.hasOwn(inst.controller.settings().rules.find(r => r.id === created.id), 'name'), false);
+  assert.match(inst.ui.dialog.querySelector('.tr-rules-list').innerHTML, /情不自禁中 · 删除/);
+
+  // 3) Create a group via save-group button click (no form submit event).
+  inst.ui.openGroupModal(null);
+  const saveGroupBtn = inst.ui.groupModal.querySelector('[data-action="save-group"]');
+  assert.ok(saveGroupBtn);
+  assert.equal(saveGroupBtn.type, 'button');
+  inst.ui.groupModal.querySelector('#tr-group-name').value = '星落测试组';
+  saveGroupBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(inst.ui.groupModal.open, false);
+  assert.ok(JSON.parse(storageMap.get('tr_sf_settings_v1')).ruleGroups.some(g => g.name === '星落测试组'));
+
+  // 4) Create a preset via preset menu + save-preset button click (no form submit event).
+  inst.ui.dialog.querySelector('[data-action="toggle-preset-menu"]').click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  inst.ui.dialog.querySelector('[data-action="create-body-preset"]').click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const savePresetBtn = inst.ui.presetModal.querySelector('[data-action="save-preset"]');
+  assert.ok(savePresetBtn);
+  assert.equal(savePresetBtn.type, 'button');
+  inst.ui.presetModal.querySelector('#tr-preset-name').value = '星落新预设';
+  savePresetBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(inst.ui.presetModal.open, false);
+  assert.equal(JSON.parse(storageMap.get('tr_sf_settings_v1')).activeBodyPresetName, '星落新预设');
+});
+
+test('starfall handles delayed setChatMessages read-back, concurrent MESSAGE_UPDATED, and resolvePendingWithServer', async () => {
+  const built = buildStarfall();
+  const bundleCode = fs.readFileSync(built.jsOut, 'utf8');
+  const doc = createDomStub();
+  const storageMap = new Map();
+  const hostListeners = new Map();
+  const starfallMessages = [
+    { db_id: 300, message_id: 0, role: 'assistant', message: '开场白。', swipe_id: 0, swipes: ['开场白。'] },
+    { db_id: 301, message_id: 1, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
+    { db_id: 302, message_id: 2, role: 'assistant', message: '她极其紧张。', swipe_id: 0, swipes: ['她极其紧张。'] },
+  ];
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    WeakMap,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    BigInt,
+    AbortController,
+    URL,
+    Blob,
+    CSS: { escape: String },
+    structuredClone,
+    innerWidth: 900,
+    innerHeight: 700,
+    screen: { width: 900, height: 700 },
+    document: doc,
+    localStorage: {
+      getItem: k => (storageMap.has(String(k)) ? storageMap.get(String(k)) : null),
+      setItem: (k, v) => storageMap.set(String(k), String(v)),
+      removeItem: k => storageMap.delete(String(k)),
+      __starfallFlush: async () => {},
+    },
+    confirm: () => true,
+    tavern_events: {
+      CHAT_CHANGED: 'CHAT_CHANGED',
+      CHAT_LOADED: 'CHAT_LOADED',
+      GENERATION_STARTED: 'GENERATION_STARTED',
+      GENERATION_STOPPED: 'GENERATION_STOPPED',
+      GENERATION_ENDED: 'GENERATION_ENDED',
+      CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+      MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      MESSAGE_EDITED: 'MESSAGE_EDITED',
+      MESSAGE_UPDATED: 'MESSAGE_UPDATED',
+      MESSAGE_DELETED: 'MESSAGE_DELETED',
+    },
+    SillyTavern: {
+      chatId: '77',
+      getCurrentChatId: () => '77',
+      getContext: () => ({ name1: 'A', name2: 'B', chatId: '77', characters: [{ name: 'B', avatar: '' }] }),
+    },
+    getLastMessageId: async () => starfallMessages.length - 1,
+    getChatMessagesAsync: async range => {
+      if (range === '0' || range === 0) return [structuredClone(starfallMessages[0])];
+      if (range === '1' || range === 1) return [structuredClone(starfallMessages[1])];
+      if (range === '2' || range === 2) return [structuredClone(starfallMessages[2])];
+      return structuredClone(starfallMessages);
+    },
+    setChatMessages: async updates => {
+      // Simulate delayed Starfall backend read-back + concurrent MESSAGE_UPDATED.
+      for (const fn of hostListeners.get('MESSAGE_UPDATED') || []) fn(updates[0]?.message_id);
+      setTimeout(() => {
+        for (const item of updates) {
+          const target = starfallMessages.find(m => (item.db_id && m.db_id === item.db_id) || m.message_id === item.message_id);
+          if (target) {
+            target.message = item.message;
+            if (Array.isArray(target.swipes)) target.swipes[target.swipe_id] = item.message;
+          }
+        }
+      }, 80);
+      return true;
+    },
+    eventOn: (ev, fn) => {
+      let list = hostListeners.get(ev);
+      if (!list) { list = []; hostListeners.set(ev, list); }
+      list.push(fn);
+    },
+    toast: () => {},
+    replaceScriptButtons: () => {},
+    addEventListener: () => {},
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  const inst = sandbox.__TR_STARFALL_INSTANCE__;
+  await inst.ui.open(1, { force: true });
+  const round = inst.ui.panelRound();
+  assert.ok(round && round.count >= 1);
+
+  // Single-floor commit succeeds despite 80ms read-back lag and concurrent MESSAGE_UPDATED.
+  await inst.controller.commit(round);
+  assert.equal(starfallMessages[1].message, '他疲惫。');
+  assert.equal(inst.host.context.chat[1].mes, '他疲惫。');
+  assert.equal(inst.controller.pendingSave, null);
+
+  // Batch commit succeeds despite 80ms read-back lag across multiple floors (0# greeting excluded by default).
+  starfallMessages[1].message = '他极其疲惫。';
+  starfallMessages[1].swipes = ['他极其疲惫。'];
+  await inst.host.syncChat();
+  inst.ui.reviewMode = 'batch';
+  inst.ui.batchSession.snapshotDirty = true;
+  inst.ui.render();
+  inst.ui.dialog.querySelector('[data-action="batch-scan"]').click();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const batchRes = await inst.controller.commitBatch(inst.ui.batchSession.scan);
+  assert.ok(batchRes.changed >= 2);
+  assert.equal(starfallMessages[1].message, '他疲惫。');
+  assert.equal(starfallMessages[2].message, '她紧张。');
+  assert.equal(inst.controller.pendingSave, null);
+
+  // resolvePendingWithServer syncs without calling fetch.
+  inst.controller.pendingSave = { kind: 'single', chatKey: JSON.stringify([null, 0, '77']), status: 'diverged' };
+  const resolved = await inst.controller.resolvePendingWithServer();
+  assert.deepEqual({ ...resolved }, { reloaded: false });
+  assert.equal(inst.controller.pendingSave, null);
+});
+
+function saveGlobalDescriptor(prop) {
+  return Object.getOwnPropertyDescriptor(globalThis, prop);
+}
+
+function setGlobalValue(prop, value) {
+  Object.defineProperty(globalThis, prop, { configurable: true, writable: true, value });
+}
+
+function restoreGlobalDescriptor(prop, desc) {
+  if (desc) Object.defineProperty(globalThis, prop, desc);
+  else delete globalThis[prop];
+}
+
+function makeMemStorage(map = new Map()) {
+  return {
+    getItem: k => (map.has(String(k)) ? map.get(String(k)) : null),
+    setItem: (k, v) => map.set(String(k), String(v)),
+    removeItem: k => map.delete(String(k)),
+    __starfallFlush: async () => {},
+  };
+}
+
+async function withPatchedGlobals(overrides, fn) {
+  const saved = new Map();
+  for (const [key, value] of Object.entries(overrides)) {
+    saved.set(key, saveGlobalDescriptor(key));
+    setGlobalValue(key, value);
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, desc] of saved.entries()) {
+      restoreGlobalDescriptor(key, desc);
+    }
+  }
+}
+
+test('starfall rollback after genuine SaveConflictError("old") prevents stray setChatMessages on persistDraft', async () => {
+  const { createStarfallHost } = await import('../starfall-adapter.js');
+  const { RevisionController } = await import('../controller.js');
+
+  const storageMap = new Map();
+  let setCalls = 0;
+  const backing = [
+    { db_id: 401, message_id: 0, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
+  ];
+
+  await withPatchedGlobals({
+    localStorage: makeMemStorage(storageMap),
+    sessionStorage: makeMemStorage(),
+    SillyTavern: {
+      chatId: '55',
+      getCurrentChatId: () => '55',
+      getContext: () => ({ name1: 'U', name2: 'C', chatId: '55', characters: [{ name: 'C', avatar: '' }] }),
+    },
+    getLastMessageId: async () => 0,
+    getChatMessagesAsync: async () => structuredClone(backing),
+    setChatMessages: async () => { setCalls++; return true; },
+  }, async () => {
+    const host = createStarfallHost({ verifyTimeoutMs: 60, verifyBatchTimeoutMs: 60, verifyPollMs: 15 });
+    const c = new RevisionController(() => host.context, host.verifyStarfallSave, { verifyBatchSave: host.verifyStarfallBatchSave });
+    await host.syncChat();
+    const round = await c.detect(0);
+    assert.ok(round && round.count >= 1);
+
+    await assert.rejects(() => c.commit(round), /星落尚未保存这次修改/);
+    assert.equal(setCalls, 1);
+    assert.equal(host.context.chat[0].mes, '他极其疲惫。');
+    assert.equal(c.pendingSave, null);
+
+    // Subsequent persistDraft must NOT re-send the rolled-back message to setChatMessages.
+    await c.persistDraft();
+    assert.equal(setCalls, 1, 'persistDraft after rollback must not invoke setChatMessages');
+  });
+});
+
+test('starfall enqueueEvent does not deadlock when setChatMessages awaits MESSAGE_UPDATED listeners', async () => {
+  const built = buildStarfall();
+  const bundleCode = fs.readFileSync(built.jsOut, 'utf8');
+  const doc = createDomStub();
+  const storageMap = new Map();
+  const hostListeners = new Map();
+  const starfallMessages = [
+    { db_id: 500, message_id: 0, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
+  ];
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, Promise, Date, Math, JSON, Map, Set, WeakMap,
+    Array, Object, String, Number, Boolean, RegExp, Error, BigInt, AbortController, URL, Blob,
+    CSS: { escape: String },
+    structuredClone,
+    innerWidth: 900, innerHeight: 700, screen: { width: 900, height: 700 },
+    document: doc,
+    localStorage: {
+      getItem: k => (storageMap.has(String(k)) ? storageMap.get(String(k)) : null),
+      setItem: (k, v) => storageMap.set(String(k), String(v)),
+      removeItem: k => storageMap.delete(String(k)),
+      __starfallFlush: async () => {},
+    },
+    confirm: () => true,
+    tavern_events: {
+      CHAT_CHANGED: 'CHAT_CHANGED', CHAT_LOADED: 'CHAT_LOADED',
+      GENERATION_STARTED: 'GENERATION_STARTED', GENERATION_STOPPED: 'GENERATION_STOPPED',
+      GENERATION_ENDED: 'GENERATION_ENDED', CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      MESSAGE_EDITED: 'MESSAGE_EDITED', MESSAGE_UPDATED: 'MESSAGE_UPDATED', MESSAGE_DELETED: 'MESSAGE_DELETED',
+    },
+    SillyTavern: {
+      chatId: '80',
+      getCurrentChatId: () => '80',
+      getContext: () => ({ name1: 'A', name2: 'B', chatId: '80', characters: [{ name: 'B', avatar: '' }] }),
+    },
+    getLastMessageId: async () => starfallMessages.length - 1,
+    getChatMessagesAsync: async range => {
+      if (range === '0' || range === 0) return [structuredClone(starfallMessages[0])];
+      return structuredClone(starfallMessages);
+    },
+    setChatMessages: async updates => {
+      for (const item of updates) {
+        const target = starfallMessages.find(m => (item.db_id && m.db_id === item.db_id) || m.message_id === item.message_id);
+        if (target) {
+          target.message = item.message;
+          if (Array.isArray(target.swipes)) target.swipes[target.swipe_id] = item.message;
+        }
+      }
+      // Host awaits all registered MESSAGE_UPDATED listeners before returning!
+      await Promise.all((hostListeners.get('MESSAGE_UPDATED') || []).map(fn => Promise.resolve(fn(updates[0]?.message_id))));
+      return true;
+    },
+    eventOn: (ev, fn) => {
+      let list = hostListeners.get(ev);
+      if (!list) { list = []; hostListeners.set(ev, list); }
+      list.push(fn);
+    },
+    toast: () => {},
+    replaceScriptButtons: () => {},
+    addEventListener: () => {},
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  const inst = sandbox.__TR_STARFALL_INSTANCE__;
+  await inst.ui.open(0, { force: true });
+  const round = inst.ui.panelRound();
+  assert.ok(round && round.count >= 1);
+
+  await Promise.race([
+    inst.controller.commit(round),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Deadlock detected in commit/eventOn')), 1000)),
+  ]);
+  assert.equal(starfallMessages[0].message, '他疲惫。');
+  assert.equal(inst.controller.pendingSave, null);
+});
+
+test('starfall verifyStarfallSave rejects mid-poll chat switch and mismatched db_id', async () => {
+  const { createStarfallHost } = await import('../starfall-adapter.js');
+  const { RevisionController } = await import('../controller.js');
+
+  const storageMap = new Map();
+  let currentChatId = '55';
+  const chats = {
+    '55': [{ db_id: 401, message_id: 0, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] }],
+    '99': [{ db_id: 901, message_id: 0, role: 'assistant', message: '他疲惫。', swipe_id: 0, swipes: ['他疲惫。'] }],
+  };
+  let switchOnRead = false;
+  let forceWrongDbId = false;
+
+  await withPatchedGlobals({
+    localStorage: makeMemStorage(storageMap),
+    sessionStorage: makeMemStorage(),
+    SillyTavern: {
+      get chatId() { return currentChatId; },
+      getCurrentChatId: () => currentChatId,
+      getContext: () => ({ name1: 'U', name2: 'C', chatId: currentChatId, characters: [{ name: 'C', avatar: '' }] }),
+    },
+    getLastMessageId: async () => 0,
+    getChatMessagesAsync: async () => {
+      await new Promise(r => setTimeout(r, 10));
+      if (switchOnRead) currentChatId = '99';
+      if (forceWrongDbId) {
+        return [{ db_id: 999, message_id: 0, role: 'assistant', message: '他疲惫。', swipe_id: 0, swipes: ['他疲惫。'] }];
+      }
+      return structuredClone(chats[currentChatId]);
+    },
+    setChatMessages: async () => true,
+  }, async () => {
+    const host = createStarfallHost({ verifyTimeoutMs: 60, verifyBatchTimeoutMs: 60, verifyPollMs: 15 });
+    const c = new RevisionController(() => host.context, host.verifyStarfallSave, { verifyBatchSave: host.verifyStarfallBatchSave });
+    await host.syncChat();
+    const round = await c.detect(0);
+    assert.ok(round && round.count >= 1);
+
+    // 1) Mid-poll chat switch must throw diverged even if new chat has identical revised text at message_id 0.
+    switchOnRead = true;
+    await assert.rejects(() => c.commit(round), /当前聊天已切换，无法确认保存结果/);
+    assert.equal(c.pendingSave?.status, 'diverged');
+    assert.notEqual(host.context.chat[0].__sfSyncedMes, '他疲惫。');
+    assert.ok(storageMap.has('tr_sf_meta_v1:55'), 'lastMetaBackup must NOT be restored on chat switch');
+
+    // 2) Mismatched db_id with matching message_id must NOT fall back to message_id or res[0].
+    currentChatId = '55';
+    switchOnRead = false;
+    c.pendingSave = null;
+    await host.syncChat();
+    // Reset host chat to clean state for a fresh detect/commit test.
+    host.context.chat[0].mes = '他极其疲惫。';
+    host.context.chat[0].swipes = ['他极其疲惫。'];
+    delete host.context.chatMetadata.text_revision;
+    storageMap.delete('tr_sf_meta_v1:55');
+    c.runtimeRounds.clear();
+    c.resetBaseline(host.context);
+    const round2 = await c.detect(0);
+    forceWrongDbId = true;
+    await assert.rejects(() => c.commit(round2), /星落中未找到对应楼层消息/);
+    assert.equal(c.pendingSave?.status, 'diverged');
+  });
+});
+
+test('starfall resolvePendingWithServer keeps pendingSave and context.chat on read failure or chat switch', async () => {
+  const built = buildStarfall();
+  const bundleCode = fs.readFileSync(built.jsOut, 'utf8');
+  const doc = createDomStub();
+  const storageMap = new Map();
+  const hostListeners = new Map();
+  let currentChatId = '77';
+  let shouldThrowRead = false;
+  const starfallMessages = [
+    { db_id: 300, message_id: 0, role: 'assistant', message: '开场白。', swipe_id: 0, swipes: ['开场白。'] },
+    { db_id: 301, message_id: 1, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
+  ];
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, Promise, Date, Math, JSON, Map, Set, WeakMap,
+    Array, Object, String, Number, Boolean, RegExp, Error, BigInt, AbortController, URL, Blob,
+    CSS: { escape: String },
+    structuredClone,
+    innerWidth: 900, innerHeight: 700, screen: { width: 900, height: 700 },
+    document: doc,
+    localStorage: {
+      getItem: k => (storageMap.has(String(k)) ? storageMap.get(String(k)) : null),
+      setItem: (k, v) => storageMap.set(String(k), String(v)),
+      removeItem: k => storageMap.delete(String(k)),
+      __starfallFlush: async () => {},
+    },
+    confirm: () => true,
+    tavern_events: {
+      CHAT_CHANGED: 'CHAT_CHANGED', CHAT_LOADED: 'CHAT_LOADED',
+      GENERATION_STARTED: 'GENERATION_STARTED', GENERATION_STOPPED: 'GENERATION_STOPPED',
+      GENERATION_ENDED: 'GENERATION_ENDED', CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      MESSAGE_EDITED: 'MESSAGE_EDITED', MESSAGE_UPDATED: 'MESSAGE_UPDATED', MESSAGE_DELETED: 'MESSAGE_DELETED',
+    },
+    SillyTavern: {
+      get chatId() { return currentChatId; },
+      getCurrentChatId: () => currentChatId,
+      getContext: () => ({ name1: 'A', name2: 'B', chatId: currentChatId, characters: [{ name: 'B', avatar: '' }] }),
+    },
+    getLastMessageId: async () => starfallMessages.length - 1,
+    getChatMessagesAsync: async () => {
+      if (shouldThrowRead) throw new Error('starfall read failed');
+      return structuredClone(starfallMessages);
+    },
+    setChatMessages: async () => true,
+    eventOn: (ev, fn) => {
+      let list = hostListeners.get(ev);
+      if (!list) { list = []; hostListeners.set(ev, list); }
+      list.push(fn);
+    },
+    toast: () => {},
+    replaceScriptButtons: () => {},
+    addEventListener: () => {},
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  const inst = sandbox.__TR_STARFALL_INSTANCE__;
+  const pending = { kind: 'single', chatKey: JSON.stringify([null, 0, '77']), status: 'diverged' };
+  inst.controller.pendingSave = pending;
+
+  // Non-strict syncChat on read failure must preserve context.chat when !chatChanged.
+  shouldThrowRead = true;
+  await inst.host.syncChat();
+  assert.equal(inst.host.context.chat.length, 2);
+
+  // resolvePendingWithServer on read failure must reject, preserve pendingSave, and preserve context.chat.
+  await assert.rejects(() => inst.controller.resolvePendingWithServer(), /starfall read failed/);
+  assert.equal(inst.controller.pendingSave, pending);
+  assert.equal(inst.host.context.chat.length, 2);
+
+  // resolvePendingWithServer when host switched chat must reject and preserve pendingSave.
+  shouldThrowRead = false;
+  currentChatId = '88';
+  await assert.rejects(() => inst.controller.resolvePendingWithServer(), /当前聊天已切换/);
+  assert.equal(inst.controller.pendingSave, pending);
+});
+
+test('starfall resolvePendingWithServer reconciles chatMetadata instead of cementing failed rounds (in-memory and reload)', async () => {
+  const built = buildStarfall();
+  const bundleCode = fs.readFileSync(built.jsOut, 'utf8');
+  const storageMap = new Map();
+  const sessionMap = new Map();
+  const starfallMessages = [
+    { db_id: 300, message_id: 0, role: 'assistant', message: '开场白。', swipe_id: 0, swipes: ['开场白。'] },
+    { db_id: 301, message_id: 1, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
+  ];
+
+  const makeSandbox = () => {
+    const doc = createDomStub();
+    const sb = {
+      console, setTimeout, clearTimeout, Promise, Date, Math, JSON, Map, Set, WeakMap,
+      Array, Object, String, Number, Boolean, RegExp, Error, BigInt, AbortController, URL, Blob,
+      CSS: { escape: String },
+      structuredClone,
+      innerWidth: 900, innerHeight: 700, screen: { width: 900, height: 700 },
+      document: doc,
+      localStorage: {
+        getItem: k => (storageMap.has(String(k)) ? storageMap.get(String(k)) : null),
+        setItem: (k, v) => storageMap.set(String(k), String(v)),
+        removeItem: k => storageMap.delete(String(k)),
+        __starfallFlush: async () => {},
+      },
+      sessionStorage: {
+        getItem: k => (sessionMap.has(String(k)) ? sessionMap.get(String(k)) : null),
+        setItem: (k, v) => sessionMap.set(String(k), String(v)),
+        removeItem: k => sessionMap.delete(String(k)),
+      },
+      confirm: () => true,
+      tavern_events: {
+        CHAT_CHANGED: 'CHAT_CHANGED', CHAT_LOADED: 'CHAT_LOADED',
+        GENERATION_STARTED: 'GENERATION_STARTED', GENERATION_STOPPED: 'GENERATION_STOPPED',
+        GENERATION_ENDED: 'GENERATION_ENDED', CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+        MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+        MESSAGE_EDITED: 'MESSAGE_EDITED', MESSAGE_UPDATED: 'MESSAGE_UPDATED', MESSAGE_DELETED: 'MESSAGE_DELETED',
+      },
+      SillyTavern: {
+        chatId: '77',
+        getCurrentChatId: () => '77',
+        getContext: () => ({ name1: 'A', name2: 'B', chatId: '77', characters: [{ name: 'B', avatar: '' }] }),
+      },
+      getLastMessageId: async () => starfallMessages.length - 1,
+      getChatMessagesAsync: async () => structuredClone(starfallMessages),
+      setChatMessages: async () => {
+        // Third-party text appears on Starfall backend -> triggers diverged!
+        starfallMessages[1].message = '第三方正文。';
+        starfallMessages[1].swipes = ['第三方正文。'];
+        return true;
+      },
+      eventOn: () => {},
+      toast: () => {},
+      replaceScriptButtons: () => {},
+      addEventListener: () => {},
+    };
+    sb.globalThis = sb;
+    sb.window = sb;
+    return sb;
+  };
+
+  // Part A: in-memory diverged save -> resolvePendingWithServer restores pre-commit metadata.
+  const sb1 = makeSandbox();
+  vm.createContext(sb1);
+  vm.runInContext(bundleCode, sb1);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const inst1 = sb1.__TR_STARFALL_INSTANCE__;
+  await inst1.ui.open(1, { force: true });
+  const round = inst1.ui.panelRound();
+  assert.ok(round && round.count >= 1);
+
+  await assert.rejects(() => inst1.controller.commit(round), /星落里的正文已变化/);
+  assert.equal(inst1.controller.pendingSave?.status, 'diverged');
+  // Optimistic failed round was written before verify failed.
+  assert.equal(JSON.parse(storageMap.get('tr_sf_meta_v1:77')).text_revision.rounds[0].reviewed, true);
+
+  // Save a snapshot of the diverged state to test Part B (reload) afterwards.
+  const divergedMetaJson = storageMap.get('tr_sf_meta_v1:77');
+  const divergedPendingJson = sessionMap.get('henge-pending-save-v1');
+
+  await inst1.controller.resolvePendingWithServer();
+  assert.equal(inst1.controller.pendingSave, null);
+  assert.equal(inst1.host.context.chat[1].mes, '第三方正文。');
+  assert.equal(inst1.host.context.chatMetadata.text_revision, undefined);
+  assert.equal(storageMap.has('tr_sf_meta_v1:77'), false);
+
+  // Part B: page reload while pendingSave and unconfirmed metadata were persisted in storage.
+  storageMap.set('tr_sf_meta_v1:77', divergedMetaJson);
+  sessionMap.set('henge-pending-save-v1', divergedPendingJson);
+  const sb2 = makeSandbox();
+  vm.createContext(sb2);
+  vm.runInContext(bundleCode, sb2);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const inst2 = sb2.__TR_STARFALL_INSTANCE__;
+  assert.equal(inst2.controller.pendingSave?.status, 'diverged');
+
+  await inst2.controller.resolvePendingWithServer();
+  assert.equal(inst2.controller.pendingSave, null);
+  const reloadedMeta = JSON.parse(storageMap.get('tr_sf_meta_v1:77'));
+  assert.equal(reloadedMeta.text_revision.rounds.length, 0);
+  assert.equal(inst2.host.context.chatMetadata.text_revision.rounds.length, 0);
+});
+
+test('starfall verifyStarfallBatchSave rolls back to old on all-before timeout and diverged on partial write', async () => {
+  const { createStarfallHost } = await import('../starfall-adapter.js');
+  const { RevisionController } = await import('../controller.js');
+  const { inspectBatchFloors, createInitialBatchSelection, toggleBatchAll, scanBatchFloors } = await import('../batch-scan.js');
+
+  const storageMap = new Map();
+  let backing = [
+    { db_id: 600, message_id: 0, role: 'assistant', message: '开场白。', swipe_id: 0, swipes: ['开场白。'] },
+    { db_id: 601, message_id: 1, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
+    { db_id: 602, message_id: 2, role: 'assistant', message: '她极其紧张。', swipe_id: 0, swipes: ['她极其紧张。'] },
+  ];
+  let partialWrite = false;
+
+  await withPatchedGlobals({
+    localStorage: makeMemStorage(storageMap),
+    sessionStorage: makeMemStorage(),
+    SillyTavern: {
+      chatId: '66',
+      getCurrentChatId: () => '66',
+      getContext: () => ({ name1: 'U', name2: 'C', chatId: '66', characters: [{ name: 'C', avatar: '' }] }),
+    },
+    getLastMessageId: async () => backing.length - 1,
+    getChatMessagesAsync: async () => structuredClone(backing),
+    setChatMessages: async updates => {
+      if (partialWrite && updates[0]) {
+        const target = backing.find(m => m.db_id === updates[0].db_id);
+        if (target) {
+          target.message = updates[0].message;
+          target.swipes = [updates[0].message];
+        }
+      }
+      return true;
+    },
+  }, async () => {
+    const host = createStarfallHost({ verifyTimeoutMs: 60, verifyBatchTimeoutMs: 60, verifyPollMs: 15 });
+    const c = new RevisionController(() => host.context, host.verifyStarfallSave, { verifyBatchSave: host.verifyStarfallBatchSave });
+    await host.syncChat();
+    // Run persistDraft first so serverBaseMetaKnown becomes false (mirrors real usage).
+    await c.detect(1);
+    const preCommitMeta = storageMap.get('tr_sf_meta_v1:66');
+    assert.equal(c.serverBaseline.known, false);
+
+    // 1) All floors remain before at timeout -> throws 'old', rolls back metadata and messages cleanly.
+    const snap1 = inspectBatchFloors(c, { includeUser: false });
+    const sel1 = createInitialBatchSelection(snap1);
+    toggleBatchAll(snap1, sel1, true);
+    const scan1 = await scanBatchFloors(c, snap1, sel1);
+    assert.equal(scan1.sections.length, 2);
+    await assert.rejects(() => c.commitBatch(scan1), /星落仍为修改前旧稿/);
+    assert.equal(c.pendingSave, null);
+    assert.equal(host.context.chat[1].mes, '他极其疲惫。');
+    assert.equal(host.context.chat[2].mes, '她极其紧张。');
+    assert.equal(storageMap.get('tr_sf_meta_v1:66'), preCommitMeta);
+
+    // 2) Partial write (floor 1 after, floor 2 before) -> still throws 'diverged'.
+    partialWrite = true;
+    const snap2 = inspectBatchFloors(c, { includeUser: false });
+    const sel2 = createInitialBatchSelection(snap2);
+    toggleBatchAll(snap2, sel2, true);
+    const scan2 = await scanBatchFloors(c, snap2, sel2);
+    await assert.rejects(() => c.commitBatch(scan2), /星落正文与本地保存状态不一致/);
+    assert.equal(c.pendingSave?.status, 'diverged');
+  });
 });

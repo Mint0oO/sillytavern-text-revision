@@ -7,7 +7,7 @@ export const MAX_RULE_SET_BYTES = 25 * 1024 * 1024;
 
 const execution = value => value === 'auto' ? 'auto' : 'review';
 const signature = rule => {
-  const { id, enabled, ...content } = validateRule(rule);
+  const { id, enabled, name, ...content } = validateRule(rule);
   return JSON.stringify(content);
 };
 

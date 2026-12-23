@@ -108,3 +108,31 @@ test('rules status distinguishes automatic triggering, execution and disabled pl
   assert.equal(ruleExecutionStatus('auto', { autoScan: false }), '已关闭自动检测，可手动检测');
   assert.equal(ruleExecutionStatus('review', { enabled: false, autoScan: false }), '插件已停用');
 });
+
+test('named rules display their name while preserving regex tooltip and search matching', () => {
+  const find = '不是([^，。！？]+)，而是([^。！？]+)';
+  const named = { id: 'named', kind: 'regex', editorVersion: 1, name: '转折句式', find, values: ['$2'], action: 'replace', enabled: true };
+  const unnamed = { id: 'unnamed', kind: 'regex', editorVersion: 1, find: '死死地?', values: [], action: 'delete', enabled: true };
+
+  const html = renderRulesView([named, unnamed], { search: '' }, 'review');
+  assert.match(html, />转折句式</);
+  assert.match(html, />死死地\?</);
+  assert.match(html, new RegExp(`title="${find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
+  assert.match(html, /aria-label="编辑规则：转折句式"/);
+  assert.match(html, /aria-label="启用规则：转折句式"/);
+
+  const byName = renderRulesView([named, unnamed], { search: '转折' }, 'review');
+  assert.match(byName, />转折句式</);
+  assert.doesNotMatch(byName, />死死地\?</);
+
+  const charHtml = renderRulesView([], { search: '' }, 'review', {}, {
+    mode: 'character',
+    characterIncludeBodyRules: true,
+    bodyRules: [named, unnamed],
+    bodyRuleGroups: [],
+    collapsedRuleGroups: new Set(),
+    expandedBodyMirrorGroups: new Set(['']),
+  });
+  assert.match(charHtml, />转折句式</);
+  assert.match(charHtml, />死死地\?</);
+});

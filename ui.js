@@ -121,6 +121,11 @@ export class RevisionUI {
       onCancel: e => { e.preventDefault(); this.run(() => this.closeRuleModal()); },
     });
     this.ruleModal.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.isComposing && e.target?.id === 'tr-rule-name') {
+        e.preventDefault();
+        this.ruleModal.querySelector('#tr-find')?.focus({ preventScroll: true });
+        return;
+      }
       if (e.key !== 'Escape') return;
       const openChoice = this.ruleModal.querySelector('.tr-rule-choice[open]');
       if (!openChoice) return;
@@ -132,6 +137,11 @@ export class RevisionUI {
       id: 'tr-group-modal', title: '分组', closeLabel: '关闭分组编辑', closeAction: 'cancel-group', onEvent,
       onClose: () => { this.groupId = null; },
       onCancel: e => { e.preventDefault(); this.groupModal.close(); },
+    });
+    this.groupModal.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || e.isComposing || e.target?.tagName !== 'INPUT') return;
+      e.preventDefault();
+      this.run(() => this.submit({ target: { id: 'tr-group-form' } }));
     });
     this.importModal = createSubmodal(this.dialog, {
       id: 'tr-import-modal', title: '导入规则集', closeLabel: '关闭导入规则集', closeAction: 'cancel-import', onEvent,
@@ -152,6 +162,11 @@ export class RevisionUI {
       id: 'tr-preset-modal', title: '规则预设', closeLabel: '关闭规则预设', closeAction: 'cancel-preset', onEvent,
       onClose: () => { this.presetModalMode = null; },
       onCancel: e => { e.preventDefault(); this.presetModal.close(); },
+    });
+    this.presetModal.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || e.isComposing || e.target?.tagName !== 'INPUT') return;
+      e.preventDefault();
+      this.run(() => this.submit({ target: { id: 'tr-preset-form' } }));
     });
 
     this.launcher = createLauncher({ onOpen: () => this.run(() => this.open()) });
@@ -240,6 +255,26 @@ export class RevisionUI {
     const el = this.dialog.querySelector('.tr-status');
     el.textContent = text;
     el.classList.toggle('tr-error', error);
+    const modals = [this.ruleModal, this.groupModal, this.presetModal, this.scopeModal, this.importModal, this.sourceModal];
+    for (const modal of modals) {
+      if (!modal) continue;
+      const existing = modal.querySelector?.('.tr-modal-error');
+      if (error && text && modal.open) {
+        const body = modal.querySelector?.('.tr-modal-body');
+        if (body && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+          let box = existing;
+          if (!box) {
+            box = document.createElement('div');
+            box.className = 'tr-modal-error';
+            box.setAttribute?.('role', 'alert');
+            body.prepend?.(box);
+          }
+          box.textContent = text;
+        }
+      } else {
+        existing?.remove?.();
+      }
+    }
     if (error && !this.dialog.open) globalThis.toastr?.warning(text, '词句修订');
   }
   badge() {
@@ -670,6 +705,7 @@ export class RevisionUI {
     this.detecting = true;
     this.panelRoundId = null;
     this.edit = null;
+    this.say('');
     this.render();
     try {
       const round = await this.c.detect(messageId, { signal: detection.signal, onReady: readyRound => {
@@ -1039,6 +1075,9 @@ export class RevisionUI {
   }
   input(e) {
     const el = e.target;
+    if (el?.closest?.('.tr-submodal')) {
+      el.closest('.tr-submodal').querySelector?.('.tr-modal-error')?.remove?.();
+    }
     if (this.screen === 'review' && this.reviewMode === 'cleanup' && this.capabilities?.cleanup) {
       if (handleCleanupInput(this, el)) return;
     }

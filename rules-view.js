@@ -90,7 +90,7 @@ export function ruleExecutionStatus(execution, { enabled = true, autoScan = true
 export function renderRulesList(all, f, execution = 'review', deletion = {}, settings = {}) {
   const isCharacterMode = settings.mode === 'character';
   const searchTerm = (f.search ?? '').toLowerCase();
-  const matchesSearch = r => !searchTerm || [r.find, ...(r.values ?? [])].join(' ').toLowerCase().includes(searchTerm);
+  const matchesSearch = r => !searchTerm || [r.name ?? '', r.find, ...(r.values ?? [])].join(' ').toLowerCase().includes(searchTerm);
   const rules = all.filter(matchesSearch);
   const groups = settings.ruleGroups ?? [];
   const groupIds = new Set(groups.map(group => group.id));
@@ -100,17 +100,18 @@ export function renderRulesList(all, f, execution = 'review', deletion = {}, set
   const deleteMode = Boolean(deletion.active), selectedIds = deletion.selectedIds instanceof Set ? deletion.selectedIds : new Set(deletion.selectedIds ?? []);
 
   const row = r => {
-    const visibleFind = summarizeRuleFind(r.find);
+    const visibleFind = r.name || summarizeRuleFind(r.find);
+    const labelText = r.name || r.find;
     const action = r.action === 'delete' ? '删除' : r.action === 'review' ? '仅提示' : (r.values?.length > 1 ? '随机替换' : '替换');
     const override = isCharacterMode ? '' : (r.execution === 'auto' ? '自动' : r.execution === 'review' ? '审查' : '');
     const priority = PRIORITY_LABELS[r.priorityLevel ?? (Number(r.priority ?? 0) > 0 ? 1 : 2)] ?? '中';
     const selected = selectedIds.has(r.id);
     const rowAction = deleteMode
-      ? `class="tr-rule" data-rule-delete="${esc(r.id)}" aria-pressed="${selected}" aria-label="${selected ? '取消选择' : '选择'}要删除的规则：${esc(r.find)}"`
-      : `class="tr-rule" data-rule="${esc(r.id)}" aria-label="编辑规则：${esc(r.find)}"`;
+      ? `class="tr-rule" data-rule-delete="${esc(r.id)}" aria-pressed="${selected}" aria-label="${selected ? '取消选择' : '选择'}要删除的规则：${esc(labelText)}"`
+      : `class="tr-rule" data-rule="${esc(r.id)}" aria-label="编辑规则：${esc(labelText)}"`;
     const rowControl = deleteMode
-      ? `<label class="tr-select tr-rule-delete-check"><input type="checkbox" data-rule-delete-check="${esc(r.id)}" aria-label="选择要删除的规则：${esc(r.find)}" ${selected ? 'checked' : ''}></label>`
-      : `<label class="tr-select"><input type="checkbox" data-rule-enabled="${esc(r.id)}" aria-label="启用规则：${esc(r.find)}" ${r.enabled !== false ? 'checked' : ''}></label>`;
+      ? `<label class="tr-select tr-rule-delete-check"><input type="checkbox" data-rule-delete-check="${esc(r.id)}" aria-label="选择要删除的规则：${esc(labelText)}" ${selected ? 'checked' : ''}></label>`
+      : `<label class="tr-select"><input type="checkbox" data-rule-enabled="${esc(r.id)}" aria-label="启用规则：${esc(labelText)}" ${r.enabled !== false ? 'checked' : ''}></label>`;
     return `<section class="tr-rule-section ${selected ? 'tr-rule-delete-selected' : ''}"><div class="tr-rule-row">${button(`<span class="tr-rule-find" title="${esc(r.find)}">${esc(visibleFind)}</span><span class="tr-meta">${deleteMode ? (selected ? '已选择' : '选择') : `${priority} · ${override}${action} ›`}</span>`, rowAction)}${rowControl}</div></section>`;
   };
   const unsupported = rules.filter(isLegacyRule);
@@ -147,14 +148,15 @@ export function renderRulesList(all, f, execution = 'review', deletion = {}, set
         ? ''
         : `<label class="tr-select tr-group-switch" title="在角色检测中启用正文「${esc(name)}」分组"><input type="checkbox" data-char-body-group="${esc(id)}" aria-label="在角色检测中启用正文${esc(name)}分组" ${enabled ? 'checked' : ''}></label>`;
       const memberRows = members.map(r => {
-        const visibleFind = summarizeRuleFind(r.find);
+        const visibleFind = r.name || summarizeRuleFind(r.find);
+        const labelText = r.name || r.find;
         const action = r.action === 'delete' ? '删除' : r.action === 'review' ? '仅提示' : (r.values?.length > 1 ? '随机替换' : '替换');
         const priority = PRIORITY_LABELS[r.priorityLevel ?? (Number(r.priority ?? 0) > 0 ? 1 : 2)] ?? '中';
         const checked = bodyState.ruleEnabled(r);
         const active = bodyState.isRuleEffective(r);
         const ruleControl = deleteMode
           ? ''
-          : `<label class="tr-select"><input type="checkbox" data-char-body-rule="${esc(r.id)}" aria-label="在角色检测中启用正文规则：${esc(r.find)}" ${checked ? 'checked' : ''}></label>`;
+          : `<label class="tr-select"><input type="checkbox" data-char-body-rule="${esc(r.id)}" aria-label="在角色检测中启用正文规则：${esc(labelText)}" ${checked ? 'checked' : ''}></label>`;
         return `<section class="tr-rule-section"><div class="tr-rule-row tr-rule-readonly ${active ? '' : 'tr-rule-inactive'}"><div class="tr-rule tr-rule-static"><span class="tr-rule-find" title="${esc(r.find)}">${esc(visibleFind)}</span><span class="tr-meta">${priority} · ${action}</span></div>${ruleControl}</div></section>`;
       }).join('');
       return `<section class="tr-body-subgroup ${enabled ? '' : 'tr-group-disabled'}"><div class="tr-body-subgroup-head">${button(`${chevronIcon(!subOpen)}<span class="tr-body-subgroup-name">${esc(name)}</span><span class="tr-meta">生效 ${activeCount} / ${allMembers.length}</span>`, `class="tr-group-collapse" data-body-group-collapse="${esc(id)}" aria-expanded="${subOpen}" aria-label="${subOpen ? '收起' : '展开'}正文${esc(name)}分组" ${searchTerm ? 'disabled' : ''}`)}${subControl}</div>${subOpen ? `<div class="tr-body-subgroup-members">${memberRows || '<p class="tr-meta tr-group-empty">分组中还没有规则。</p>'}</div>` : ''}</section>`;

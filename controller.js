@@ -32,8 +32,15 @@ export const hasStrictSwipe = (message, sid = swipeId(message), expectedText = m
   const slot = message.swipes[sid];
   return typeof slot === 'string' && slot === expectedText;
 };
+const stripRuleNames = rules => Array.isArray(rules)
+  ? rules.map(rule => {
+    if (!rule || typeof rule !== 'object' || !Object.hasOwn(rule, 'name')) return rule;
+    const { name, ...rest } = rule;
+    return rest;
+  })
+  : rules;
 export const rulesKey = settings => {
-  const input = JSON.stringify([settings.enabled !== false, settings.ruleExecution ?? 'review', settings.ungroupedEnabled !== false, settings.rules, settings.ruleGroups]);
+  const input = JSON.stringify([settings.enabled !== false, settings.ruleExecution ?? 'review', settings.ungroupedEnabled !== false, stripRuleNames(settings.rules), settings.ruleGroups]);
   let hash = 0xcbf29ce484222325n;
   for (let i = 0; i < input.length; i++) hash = BigInt.asUintN(64, (hash ^ BigInt(input.charCodeAt(i))) * 0x100000001b3n);
   return `${input.length}:${hash.toString(16)}`;

@@ -530,7 +530,7 @@ export function findSnapshotTarget(snapshot, targetId) {
 }
 
 const ruleSignature = rule => {
-  const { id, enabled, execution, groupId, priorityLevel, ...content } = validateRule(rule);
+  const { id, enabled, execution, groupId, priorityLevel, name, ...content } = validateRule(rule);
   return JSON.stringify(content);
 };
 

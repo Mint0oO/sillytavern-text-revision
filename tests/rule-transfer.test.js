@@ -75,3 +75,18 @@ test('legacy numeric priorities convert with a warning when distinct values coll
   assert.deepEqual(imported.priorityMigration, [20, 10]);
   assert.deepEqual(imported.priorityMigrationRules.map(rule => rule.find), ['甲', '乙']);
 });
+
+test('optional rule names survive export/import and do not bypass deduplication', () => {
+  const named = validateRule({ kind: 'regex', editorVersion: 1, name: '程度词', find: '极其', values: ['很'], action: 'replace', execution: 'inherit' });
+  const unnamed = regexRule('死死地?', []);
+  const json = stringifyRuleSet({ ruleExecution: 'review', rules: [named, unnamed] });
+  const parsed = parseRuleSet(json);
+  assert.equal(parsed.rules[0].name, '程度词');
+  assert.equal(Object.hasOwn(parsed.rules[1], 'name'), false);
+
+  const differentNameSameRule = { ...regexRule('极其', ['很']), name: '另一个名字' };
+  const appended = applyRuleSet([named], { ruleExecution: 'review', rules: [differentNameSameRule] }, 'append');
+  assert.equal(appended.added, 0);
+  assert.equal(appended.skipped, 1);
+  assert.equal(appended.rules[0].name, '程度词');
+});

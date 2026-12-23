@@ -276,6 +276,17 @@
 #tr-root .tr-submodal .tr-modal-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--tr-border)}
 #tr-root .tr-submodal h3{margin:0;font-size:15px;font-weight:500;color:var(--tr-ink);white-space:nowrap}
 #tr-root .tr-submodal .tr-modal-body{min-height:0;padding:6px 14px 14px;overflow-y:auto;overscroll-behavior:contain}
+#tr-root .tr-modal-error{margin:8px 0;padding:8px 10px;border:1px solid var(--tr-strike);border-radius:6px;color:var(--tr-strike);font-size:12px;background:color-mix(in srgb,var(--tr-strike) 8%,var(--tr-surface))}
+#tr-root #tr-rule-modal .tr-modal-head h3{display:flex;align-items:center;flex:1;min-width:0;gap:0;white-space:nowrap}
+#tr-root #tr-rule-modal .tr-rule-modal-prefix{flex:none;color:var(--tr-muted);font-weight:400}
+#tr-root #tr-rule-modal .tr-rule-name-wrap{display:inline-grid;grid-template-columns:minmax(0,1fr);align-items:center;flex:0 1 auto;min-width:0;max-width:100%}
+#tr-root #tr-rule-modal .tr-rule-name-sizer,#tr-root #tr-rule-modal .tr-rule-name-input{grid-area:1/1;font-family:inherit;font-size:15px;font-weight:600;line-height:1.5;padding:2px 4px;margin:0}
+#tr-root #tr-rule-modal .tr-rule-name-sizer{visibility:hidden;white-space:pre;overflow:hidden;pointer-events:none}
+#tr-root #tr-rule-modal .tr-rule-name-input{display:block;width:100%;min-width:0;height:auto;border:0;border-radius:4px;background:transparent;color:var(--tr-ink);box-shadow:none;outline:none;cursor:text}
+#tr-root #tr-rule-modal .tr-rule-name-input::placeholder{color:var(--tr-ink);opacity:1;font-weight:600}
+#tr-root #tr-rule-modal .tr-rule-name-input:hover{background:var(--tr-soft)}
+#tr-root #tr-rule-modal .tr-rule-name-input:focus{background:var(--tr-soft);box-shadow:inset 0 -1.5px 0 var(--tr-ink)}
+#tr-root #tr-rule-modal .tr-rule-name-input:focus::placeholder{color:var(--tr-muted);opacity:.65;font-weight:500}
 #tr-root #tr-rule-modal .tr-rule-editor{background:none;padding:0;margin:0}
 #tr-root #tr-rule-modal textarea{min-height:72px}
 #tr-root #tr-rule-modal details>textarea{margin:6px 0 8px}

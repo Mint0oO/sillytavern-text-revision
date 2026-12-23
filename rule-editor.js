@@ -18,7 +18,7 @@ export function createRuleDraft(rule) {
   }
   const wholeReplacement = rule?.replacementMode === 'text';
   let values = rule?.action === 'delete' ? [] : rule?.values ?? [];
-  return { find, valuesText: wholeReplacement ? values.join('') : formatRuleValues(values), wholeReplacement,
+  return { name: rule?.name ?? '', find, valuesText: wholeReplacement ? values.join('') : formatRuleValues(values), wholeReplacement,
     priorityLevel: priorityLevel(rule), groupId: rule?.groupId ?? '',
     execution: rule?.execution === 'auto' || rule?.execution === 'review' ? rule.execution : 'inherit', sample: '' };
 }
@@ -26,6 +26,7 @@ export function createRuleDraft(rule) {
 export function simpleRule(draft, old) {
   const values = draft.wholeReplacement ? (draft.valuesText.length ? [draft.valuesText] : []) : parseRuleValues(draft.valuesText);
   return validateRule({ id: old?.id, enabled: old?.enabled ?? true, kind: 'regex', editorVersion: 1,
+    name: draft.name ?? '',
     find: draft.find, values, action: values.length ? 'replace' : 'delete', remove: !values.length,
     replacementMode: draft.wholeReplacement ? 'text' : 'candidates',
     execution: draft.execution ?? old?.execution ?? 'inherit',

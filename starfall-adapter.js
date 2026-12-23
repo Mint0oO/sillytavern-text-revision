@@ -1,4 +1,5 @@
-import { RevisionController, SaveConflictError, KEY, messageRole, clone } from './controller.js';
+import { RevisionController, SaveConflictError, KEY, messageRole, clone, chatKey } from './controller.js';
+import { textKey } from './history-store.js';
 import { RevisionUI } from './ui.js';
 import { attachAutoDetection } from './auto-detection.js';
 import { collectRegex } from './regex-worker.js';
@@ -69,17 +70,30 @@ function readJson(key, fallback) {
 
 function createStorageManager() {
   let flushTimer = null;
+  let pendingTrailing = false;
+  const doFlush = () => {
+    try { globalThis.localStorage?.__starfallFlush?.()?.catch?.(() => { }); } catch { }
+  };
   const flush = (immediate = false) => {
-    const doFlush = () => {
-      try { globalThis.localStorage?.__starfallFlush?.()?.catch?.(() => { }); } catch { }
-    };
     if (immediate) {
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      pendingTrailing = false;
       doFlush();
       return;
     }
-    if (flushTimer) clearTimeout(flushTimer);
-    flushTimer = setTimeout(() => { flushTimer = null; doFlush(); }, 150);
+    if (!flushTimer) {
+      doFlush();
+      pendingTrailing = false;
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        if (pendingTrailing) {
+          pendingTrailing = false;
+          doFlush();
+        }
+      }, 150);
+    } else {
+      pendingTrailing = true;
+    }
   };
   const writeJson = (key, value, immediate = false) => {
     try {
@@ -145,7 +159,9 @@ function createEventEmitter() {
   return { on, once, off, removeListener: off, emit };
 }
 
-async function fetchStarfallMessages() {
+const FETCH_FAILED = Symbol('fetch_failed');
+
+async function fetchStarfallMessages({ throwOnError = false } = {}) {
   const reader = globalThis.getChatMessagesAsync ?? globalThis.getChatMessages;
   if (typeof reader !== 'function') {
     const fallbackChat = globalThis.SillyTavern?.getContext?.()?.chat;
@@ -161,13 +177,45 @@ async function fetchStarfallMessages() {
     } catch { }
   }
   const candidates = lastId >= 0 ? [`0-${lastId}`, '0-{{lastMessageId}}', -1] : ['0-{{lastMessageId}}', -1];
+  let lastError = null;
   for (const range of candidates) {
     try {
       const result = await reader(range, { include_swipes: true });
       if (Array.isArray(result)) return result;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  if (throwOnError) {
+    throw lastError || new Error('无法读取星落对话消息。');
+  }
+  return FETCH_FAILED;
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function matchesTargetRecord(r, sfId, sfDbId) {
+  if (!r || typeof r !== 'object') return false;
+  const hasRecDbId = r.db_id !== undefined && r.db_id !== null && r.db_id !== '' && Number.isFinite(Number(r.db_id));
+  if (sfDbId !== null && hasRecDbId) {
+    return Number(r.db_id) === sfDbId;
+  }
+  const hasRecMsgId = r.message_id !== undefined && r.message_id !== null && r.message_id !== '' && Number.isFinite(Number(r.message_id));
+  return hasRecMsgId && Number(r.message_id) === sfId;
+}
+
+async function readTargetRecord(reader, sfId, sfDbId) {
+  for (const query of [String(sfId), sfId]) {
+    try {
+      const res = await reader(query, { include_swipes: true });
+      if (Array.isArray(res) && res.length) {
+        const hit = res.find(r => matchesTargetRecord(r, sfId, sfDbId)) ?? null;
+        if (hit) return hit;
+      }
     } catch { }
   }
-  return [];
+  const all = await fetchStarfallMessages({ throwOnError: true });
+  return all.find(r => matchesTargetRecord(r, sfId, sfDbId)) ?? null;
 }
 
 function normalizeMessage(rec, fallbackIndex, existingByKey, uidMap) {
@@ -208,6 +256,7 @@ function normalizeMessage(rec, fallbackIndex, existingByKey, uidMap) {
     existing.__sfId = sfId;
     existing.__sfDbId = sfDbId;
     existing.__sfUidKey = sfUidKey;
+    existing.__sfSyncedMes = mes;
     return existing;
   }
   return {
@@ -222,10 +271,11 @@ function normalizeMessage(rec, fallbackIndex, existingByKey, uidMap) {
     __sfId: sfId,
     __sfDbId: sfDbId,
     __sfUidKey: sfUidKey,
+    __sfSyncedMes: mes,
   };
 }
 
-export function createStarfallHost() {
+export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutMs = 5000, verifyPollMs = 120 } = {}) {
   const storage = createStorageManager();
   const eventSource = createEventEmitter();
   const baseEvents = {
@@ -246,6 +296,37 @@ export function createStarfallHost() {
   const dirtyMessages = new Map();
   let uidMap = {};
   let loadedChatId = null;
+  let lastMetaBackup = { chatId: null, hadKey: false, value: null };
+  let confirmedMeta = { chatId: null, hadKey: false, value: null };
+  let hasPendingConflict = () => false;
+
+  const readMetaSnapshot = chatId => {
+    const metaKey = `${META_PREFIX}${chatId}`;
+    let raw = null;
+    try { raw = globalThis.localStorage?.getItem?.(metaKey); } catch { }
+    const hadKey = raw !== null && raw !== undefined;
+    const value = hadKey ? readJson(metaKey, {}) : {};
+    return { chatId, hadKey, value: clone(value) };
+  };
+
+  const writeMetaSnapshot = (chatId, hadKey, value) => {
+    const metaKey = `${META_PREFIX}${chatId}`;
+    try {
+      if (!hadKey) {
+        globalThis.localStorage?.removeItem?.(metaKey);
+        storage.flush(true);
+      } else {
+        storage.writeJson(metaKey, clone(value || {}), true);
+      }
+    } catch { }
+  };
+
+  const restoreLastMeta = chatId => {
+    if (lastMetaBackup.chatId !== chatId) return;
+    const backup = lastMetaBackup;
+    lastMetaBackup = { chatId: null, hadKey: false, value: null };
+    writeMetaSnapshot(chatId, backup.hadKey, backup.value);
+  };
 
   const storedSettings = readJson(SETTINGS_KEY, null);
   const initialPluginSettings = storedSettings ?? {
@@ -274,7 +355,8 @@ export function createStarfallHost() {
     eventTypes,
     getCurrentChatId: () => context.chatId,
     saveSettingsDebounced() {
-      storage.writeJson(SETTINGS_KEY, context.extensionSettings?.[KEY] ?? {});
+      const ok = storage.writeJson(SETTINGS_KEY, context.extensionSettings?.[KEY] ?? {});
+      if (!ok) globalThis.toast?.('error', '本地存储写入失败，规则或设置可能未保存。');
     },
     substituteParamsExtended(macro) {
       if (/^\{\{user\}\}$/i.test(macro)) return context.name1 || '';
@@ -301,14 +383,25 @@ export function createStarfallHost() {
         if (uid && message.__sfUidKey) uidMap[message.__sfUidKey] = uid;
       }
       storage.writeJson(`${UIDS_PREFIX}${context.chatId}`, uidMap);
-      storage.writeJson(`${META_PREFIX}${context.chatId}`, context.chatMetadata || {}, true);
+      const metaKey = `${META_PREFIX}${context.chatId}`;
+      let rawPrev = null;
+      try { rawPrev = globalThis.localStorage?.getItem?.(metaKey); } catch { }
+      lastMetaBackup = {
+        chatId: context.chatId,
+        hadKey: rawPrev !== null && rawPrev !== undefined,
+        value: rawPrev ? readJson(metaKey, {}) : null,
+      };
+      storage.writeJson(metaKey, context.chatMetadata || {}, true);
       if (!dirtyMessages.size) return true;
-      const updates = [...dirtyMessages.values()].map(m => ({
-        message_id: m.__sfId,
-        ...(m.__sfDbId !== null && m.__sfDbId !== undefined ? { db_id: m.__sfDbId } : {}),
-        message: m.mes,
-      }));
+      const updates = [...dirtyMessages.values()]
+        .filter(m => m && m.mes !== m.__sfSyncedMes)
+        .map(m => ({
+          message_id: m.__sfId,
+          ...(m.__sfDbId !== null && m.__sfDbId !== undefined ? { db_id: m.__sfDbId } : {}),
+          message: m.mes,
+        }));
       try {
+        if (!updates.length) return true;
         if (typeof globalThis.setChatMessages === 'function') {
           await globalThis.setChatMessages(updates, { refresh: 'affected' });
         } else if (typeof globalThis.setChatMessage === 'function') {
@@ -321,10 +414,12 @@ export function createStarfallHost() {
     },
   };
 
-  const syncChat = async () => {
+  const syncChat = async ({ strict = false } = {}) => {
     const nextChatId = resolveChatId();
     const stCtx = globalThis.SillyTavern?.getContext?.() || {};
     const chatChanged = nextChatId !== loadedChatId;
+    const rawRecords = await fetchStarfallMessages({ throwOnError: strict });
+
     context.chatId = nextChatId;
     context.name1 = stCtx.name1 ?? globalThis.SillyTavern?.name1 ?? '';
     context.name2 = stCtx.name2 ?? globalThis.SillyTavern?.name2 ?? '';
@@ -334,7 +429,16 @@ export function createStarfallHost() {
       loadedChatId = nextChatId;
       dirtyMessages.clear();
       uidMap = readJson(`${UIDS_PREFIX}${nextChatId}`, {});
-      context.chatMetadata = readJson(`${META_PREFIX}${nextChatId}`, {});
+      const snapshot = readMetaSnapshot(nextChatId);
+      context.chatMetadata = clone(snapshot.value);
+      confirmedMeta = hasPendingConflict(nextChatId)
+        ? { chatId: null, hadKey: false, value: null }
+        : snapshot;
+    }
+
+    if (rawRecords === FETCH_FAILED) {
+      if (chatChanged) context.chat = [];
+      return context;
     }
 
     const existingByKey = new Map();
@@ -344,7 +448,6 @@ export function createStarfallHost() {
       }
     }
 
-    const rawRecords = await fetchStarfallMessages();
     const nextChat = [];
     rawRecords.forEach((rec, index) => {
       if (!rec || typeof rec !== 'object') return;
@@ -360,7 +463,55 @@ export function createStarfallHost() {
     return context;
   };
 
+  const assertSameChat = chatId => {
+    if (resolveChatId() !== chatId) {
+      throw new SaveConflictError('diverged', '当前聊天已切换，无法确认保存结果。');
+    }
+  };
+
+  const findRoundTargetMessage = (chat, round) => {
+    if (!Array.isArray(chat) || !round) return null;
+    if (round.messageUid) {
+      const uidMatches = chat.filter(m => m?.extra?.[KEY]?.id === round.messageUid);
+      if (uidMatches.length === 1) return uidMatches[0];
+      if (uidMatches.length > 1) return null;
+    }
+    if (Number.isInteger(round.messageId) && round.messageId >= 0 && round.messageId < chat.length) {
+      const candidate = chat[round.messageId];
+      if (!candidate) return null;
+      if (round.role && messageRole(candidate) !== round.role) return null;
+      return candidate;
+    }
+    return null;
+  };
+
+  const reconcileMetadataAfterConflict = (chatId = context.chatId) => {
+    if (lastMetaBackup.chatId === chatId) {
+      lastMetaBackup = { chatId: null, hadKey: false, value: null };
+    }
+    if (confirmedMeta.chatId === chatId) {
+      const restored = confirmedMeta.hadKey ? clone(confirmedMeta.value || {}) : {};
+      context.chatMetadata = restored;
+      writeMetaSnapshot(chatId, confirmedMeta.hadKey, restored);
+      return context.chatMetadata;
+    }
+    const snapshot = readMetaSnapshot(chatId);
+    const meta = snapshot.hadKey ? clone(snapshot.value || {}) : {};
+    if (meta?.[KEY] && Array.isArray(meta[KEY].rounds)) {
+      meta[KEY].rounds = meta[KEY].rounds.filter(round => {
+        if (typeof round?.expectedKey !== 'string') return true;
+        const msg = findRoundTargetMessage(context.chat, round);
+        return Boolean(msg && textKey(msg.mes) === round.expectedKey);
+      });
+    }
+    context.chatMetadata = meta;
+    writeMetaSnapshot(chatId, snapshot.hadKey, meta);
+    confirmedMeta = { chatId, hadKey: snapshot.hadKey, value: clone(meta) };
+    return context.chatMetadata;
+  };
+
   const verifyStarfallSave = async (c, round, text, before, requireRecord = false, options = {}) => {
+    assertSameChat(c.chatId);
     const savedMeta = readJson(`${META_PREFIX}${c.chatId}`, {});
     const expectedRecord = c.chatMetadata?.[KEY]?.rounds?.find(item => item.id === round.id);
     const savedRecord = savedMeta?.[KEY]?.rounds?.find(item => item.id === round.id);
@@ -370,6 +521,7 @@ export function createStarfallHost() {
     const mode = options.mode ?? (before === undefined ? 'review-status' : 'body');
     if (requireRecord) {
       if (!recordMatches) throw new SaveConflictError('old', '本地记录尚未保存这次检测或审阅状态。');
+      confirmedMeta = readMetaSnapshot(c.chatId);
       return { metadata: savedMeta };
     }
     if (!recordMatches && mode === 'review-status') {
@@ -383,74 +535,130 @@ export function createStarfallHost() {
     if (typeof reader !== 'function') {
       if (!msg || msg.mes !== text) throw new SaveConflictError(msg?.mes === before ? 'old' : 'diverged', '正文保存状态未确认。');
       if (!recordMatches) throw new SaveConflictError('diverged', '本地记录与正文不一致。');
+      msg.__sfSyncedMes = text;
+      confirmedMeta = readMetaSnapshot(c.chatId);
       return { metadata: savedMeta };
     }
 
-    let records = null;
-    for (const query of [String(sfId), sfId, '0-{{lastMessageId}}', -1]) {
+    const shouldPoll = mode !== 'review-status' && text !== before;
+    const deadline = Date.now() + (shouldPoll ? Math.max(0, verifyTimeoutMs) : 0);
+    while (true) {
+      assertSameChat(c.chatId);
+      let targetRec;
       try {
-        const res = await reader(query, { include_swipes: true });
-        if (Array.isArray(res) && res.length) { records = res; break; }
-      } catch { }
+        targetRec = await readTargetRecord(reader, sfId, sfDbId);
+      } catch (err) {
+        assertSameChat(c.chatId);
+        throw err;
+      }
+      assertSameChat(c.chatId);
+      if (!targetRec) throw new SaveConflictError('diverged', '星落中未找到对应楼层消息。');
+      if (round.role) {
+        const recRole = (typeof targetRec.is_system === 'boolean' && targetRec.is_system) || targetRec.role === 'system'
+          ? 'system'
+          : ((typeof targetRec.is_user === 'boolean' ? targetRec.is_user : targetRec.role === 'user') ? 'user' : 'assistant');
+        if (recRole !== round.role) throw new SaveConflictError('diverged', '星落消息角色已变化。');
+      }
+      const savedText = typeof targetRec.message === 'string' ? targetRec.message : targetRec.mes;
+      if (savedText === text) {
+        if (msg) msg.__sfSyncedMes = text;
+        if (!recordMatches) throw new SaveConflictError('diverged', '本地记录尚未与正文同步。');
+        confirmedMeta = readMetaSnapshot(c.chatId);
+        return { metadata: savedMeta };
+      }
+      if (savedText !== before) {
+        throw new SaveConflictError('diverged', '星落里的正文已变化，请核对。');
+      }
+      const remaining = deadline - Date.now();
+      if (!shouldPoll || remaining <= 0) {
+        if (shouldPoll) restoreLastMeta(c.chatId);
+        throw new SaveConflictError('old', '星落尚未保存这次修改。');
+      }
+      await sleep(Math.min(verifyPollMs, remaining));
     }
-    const targetRec = records?.find(r => (sfDbId !== null && Number(r?.db_id) === sfDbId) || Number(r?.message_id) === sfId) ?? (records?.length === 1 ? records[0] : null);
-    if (!targetRec) throw new SaveConflictError('diverged', '星落中未找到对应楼层消息。');
-    if (round.role) {
-      const recRole = (typeof targetRec.is_system === 'boolean' && targetRec.is_system) || targetRec.role === 'system'
-        ? 'system'
-        : ((typeof targetRec.is_user === 'boolean' ? targetRec.is_user : targetRec.role === 'user') ? 'user' : 'assistant');
-      if (recRole !== round.role) throw new SaveConflictError('diverged', '星落消息角色已变化。');
-    }
-    const savedText = typeof targetRec.message === 'string' ? targetRec.message : targetRec.mes;
-    if (savedText !== text) {
-      throw new SaveConflictError(savedText === before ? 'old' : 'diverged', savedText === before ? '星落尚未保存这次修改。' : '星落里的正文已变化，请核对。');
-    }
-    if (!recordMatches) throw new SaveConflictError('diverged', '本地记录尚未与正文同步。');
-    return { metadata: savedMeta };
   };
 
   const verifyStarfallBatchSave = async (c, plan, expectedMeta, { serverBaseMeta, serverBaseMetaKnown = false } = {}) => {
+    assertSameChat(c.chatId);
     const savedMetaRoot = readJson(`${META_PREFIX}${c.chatId}`, {});
     const savedMeta = savedMetaRoot?.[KEY] ?? null;
     const metaIsExpected = JSON.stringify(savedMeta) === JSON.stringify(expectedMeta ?? null);
-    const metaIsBase = Boolean(serverBaseMetaKnown) && JSON.stringify(savedMeta) === JSON.stringify(serverBaseMeta ?? null);
 
     const items = plan?.items ?? [];
-    if (!items.length) return { metadata: { [KEY]: savedMeta }, messages: [] };
-    const rawRecords = await fetchStarfallMessages();
+    if (!items.length) {
+      confirmedMeta = readMetaSnapshot(c.chatId);
+      return { metadata: { [KEY]: savedMeta }, messages: [] };
+    }
     const recRoleOf = r => ((typeof r?.is_system === 'boolean' && r.is_system) || r?.role === 'system')
       ? 'system'
       : ((typeof r?.is_user === 'boolean' ? r.is_user : r?.role === 'user') ? 'user' : 'assistant');
 
-    let allAfter = true;
-    let allBefore = true;
-    for (const item of items) {
-      const localMsg = item.liveMessage
-        ?? (item.messageUid ? (c.chat ?? []).find(m => m?.extra?.[KEY]?.id === item.messageUid) : null)
-        ?? c.chat?.[item.messageId]
-        ?? null;
-      const sfId = localMsg?.__sfId ?? item.messageId;
-      const sfDbId = localMsg?.__sfDbId ?? null;
-      const targetRec = rawRecords.find(r => (sfDbId !== null && Number(r?.db_id) === sfDbId) || Number(r?.message_id) === sfId);
-      if (!targetRec) throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 星落中未找到对应楼层消息。`);
-      if (item.role && recRoleOf(targetRec) !== item.role) {
-        throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 星落消息角色已变化。`);
+    const deadline = Date.now() + Math.max(0, verifyBatchTimeoutMs);
+    while (true) {
+      assertSameChat(c.chatId);
+      let rawRecords;
+      try {
+        rawRecords = await fetchStarfallMessages({ throwOnError: true });
+      } catch (err) {
+        assertSameChat(c.chatId);
+        throw err;
       }
-      const savedText = typeof targetRec.message === 'string' ? targetRec.message : targetRec.mes;
-      const isAfter = savedText === item.after;
-      const isBefore = savedText === item.before;
-      if (!isAfter) allAfter = false;
-      if (!isBefore) allBefore = false;
-      if (!isAfter && !isBefore) {
-        throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 星落正文已出现第三方修改。`);
+      assertSameChat(c.chatId);
+      let allAfter = true;
+      let allBefore = true;
+      const resolvedLocalMsgs = [];
+      for (const item of items) {
+        const localMsg = item.liveMessage
+          ?? (item.messageUid ? (c.chat ?? []).find(m => m?.extra?.[KEY]?.id === item.messageUid) : null)
+          ?? c.chat?.[item.messageId]
+          ?? null;
+        const sfId = localMsg?.__sfId ?? item.messageId;
+        const sfDbId = localMsg?.__sfDbId ?? null;
+        const targetRec = rawRecords.find(r => matchesTargetRecord(r, sfId, sfDbId));
+        if (!targetRec) throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 星落中未找到对应楼层消息。`);
+        if (item.role && recRoleOf(targetRec) !== item.role) {
+          throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 星落消息角色已变化。`);
+        }
+        const savedText = typeof targetRec.message === 'string' ? targetRec.message : targetRec.mes;
+        const isAfter = savedText === item.after;
+        const isBefore = savedText === item.before;
+        if (!isAfter) allAfter = false;
+        if (!isBefore) allBefore = false;
+        if (!isAfter && !isBefore) {
+          throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 星落正文已出现第三方修改。`);
+        }
+        resolvedLocalMsgs.push({ localMsg, after: item.after });
       }
+      if (allAfter) {
+        if (!metaIsExpected) throw new SaveConflictError('diverged', '星落正文与本地保存状态不一致。');
+        for (const { localMsg, after } of resolvedLocalMsgs) {
+          if (localMsg) localMsg.__sfSyncedMes = after;
+        }
+        confirmedMeta = readMetaSnapshot(c.chatId);
+        return { metadata: { [KEY]: savedMeta }, messages: rawRecords };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        assertSameChat(c.chatId);
+        if (allBefore && items.length > 0 && resolvedLocalMsgs.length === items.length) {
+          restoreLastMeta(c.chatId);
+          throw new SaveConflictError('old', '星落仍为修改前旧稿。');
+        }
+        throw new SaveConflictError('diverged', '星落正文与本地保存状态不一致。');
+      }
+      await sleep(Math.min(verifyPollMs, remaining));
     }
-    if (allAfter && metaIsExpected) return { metadata: { [KEY]: savedMeta }, messages: rawRecords };
-    if (allBefore && metaIsBase) throw new SaveConflictError('old', '星落仍为修改前旧稿。');
-    throw new SaveConflictError('diverged', '星落正文与本地保存状态不一致。');
   };
 
-  return { context, syncChat, verifyStarfallSave, verifyStarfallBatchSave, storage };
+  return {
+    context,
+    syncChat,
+    verifyStarfallSave,
+    verifyStarfallBatchSave,
+    storage,
+    reconcileMetadataAfterConflict,
+    setHasPendingConflict: fn => { hasPendingConflict = typeof fn === 'function' ? fn : () => false; },
+  };
 }
 
 function setupExportModal(ui) {
@@ -567,6 +775,31 @@ export async function initStarfall() {
 
   const host = createStarfallHost();
   const c = new RevisionController(() => host.context, host.verifyStarfallSave, { verifyBatchSave: host.verifyStarfallBatchSave });
+  host.setHasPendingConflict(chatId => Boolean(
+    c.pendingSave && c.pendingSave.chatKey === JSON.stringify([host.context.groupId ?? null, host.context.characterId ?? null, chatId])
+  ));
+  c.resolvePendingWithServer = async () => {
+    if (c.busy) throw new Error('正在处理，请稍候。');
+    const pending = c.pendingSave;
+    if (!pending || pending.chatKey !== chatKey(host.context)) throw new Error('当前聊天没有待解除的保存冲突。');
+    c.busy = true;
+    c.onChange({ type: 'busy' });
+    try {
+      await host.syncChat({ strict: true });
+      if (chatKey(host.context) !== pending.chatKey) {
+        throw new Error('当前聊天已切换，无法解除保存冲突。');
+      }
+      host.reconcileMetadataAfterConflict(host.context.chatId);
+      c.runtimeRounds.clear();
+      c.resetBaseline(host.context);
+      c.pendingSave = null;
+      c.savePendingState();
+      return { reloaded: false };
+    } finally {
+      c.busy = false;
+      c.onChange();
+    }
+  };
   const ui = new RevisionUI(c, {
     floorSwitcher: true,
     batchReview: true,
@@ -681,23 +914,34 @@ export async function initStarfall() {
     if (!eventName || typeof globalThis.eventOn !== 'function') return;
     globalThis.eventOn(eventName, (...args) => {
       eventTail = eventTail.then(() => fn(eventName, ...args)).catch(() => { });
-      return eventTail;
     });
   };
+  const waitForWrites = async () => {
+    while (c.busy) {
+      await c.writeTail.catch(() => { });
+      if (c.busy) await sleep(20);
+    }
+    await c.writeTail.catch(() => { });
+  };
+  const snapshotMessages = () => (host.context.chat ?? []).map(m => (m ? `${m.__sfUidKey}\0${m.mes}` : ''));
 
   enqueueEvent('GENERATION_STARTED', async (ev, ...args) => {
     await host.context.eventSource.emit(ev, ...args);
   });
   for (const key of ['CHAT_CHANGED', 'CHAT_LOADED']) {
     enqueueEvent(key, async (ev, ...args) => {
+      await waitForWrites();
       await host.syncChat();
       await host.context.eventSource.emit(host.context.eventTypes.CHAT_CHANGED, ...args);
       await ui.open();
     });
   }
-  for (const key of ['CHARACTER_MESSAGE_RENDERED', 'MESSAGE_RECEIVED', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'MESSAGE_SWIPED', 'MESSAGE_UPDATED', 'MESSAGE_DELETED']) {
+  for (const key of ['CHARACTER_MESSAGE_RENDERED', 'MESSAGE_RECEIVED', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'MESSAGE_SWIPED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_DELETED']) {
     enqueueEvent(key, async (ev, ...args) => {
+      await waitForWrites();
+      const beforeSnap = key === 'MESSAGE_UPDATED' ? snapshotMessages() : null;
       await host.syncChat();
+      const changed = beforeSnap !== null && JSON.stringify(beforeSnap) !== JSON.stringify(snapshotMessages());
       if (ui.batchSession) ui.batchSession.snapshotDirty = true;
       if (ui.cleanupSession) ui.cleanupSession.snapshotDirty = true;
       let mappedArgs = args;
@@ -706,6 +950,7 @@ export async function initStarfall() {
         if (latest >= 0) mappedArgs = [latest];
       }
       await host.context.eventSource.emit(ev, ...mappedArgs);
+      if (key === 'MESSAGE_UPDATED' && changed && !c.busy) c.onChange();
     });
   }
 
@@ -714,11 +959,18 @@ export async function initStarfall() {
   }
 
   const flushOnLeave = () => host.storage.flush(true);
+  const flushOnVisibility = () => { if (document?.hidden) host.storage.flush(true); };
   globalThis.addEventListener?.('pagehide', flushOnLeave);
   globalThis.addEventListener?.('beforeunload', flushOnLeave);
+  if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', flushOnVisibility);
 
   await host.syncChat();
-  await ui.open();
+  try {
+    await ui.open();
+  } catch (err) {
+    if (!c.pendingSave) throw err;
+    ui.say(err.message, true);
+  }
 
   const instance = { host, controller: c, ui };
   globalThis.__TR_STARFALL_INSTANCE__ = instance;

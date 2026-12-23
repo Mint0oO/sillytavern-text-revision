@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRuleDraft, simpleRule, isLegacyRule } from '../rule-editor.js';
 import { validateRule, applySelected } from '../engine.js';
+import { rulesKey } from '../controller.js';
 import { scanPrepared } from '../scanner.js';
 import { parseRegex, parseRegexes, splitRegexBranches } from '../regex-support.js';
 import { renderRuleForm } from '../rule-form.js';
@@ -133,4 +134,37 @@ test('whole-text replacements remain editable as current regex rules', () => {
   assert.equal(isLegacyRule(old), false);
   const html = renderRuleForm(createRuleDraft(old));
   assert.match(html, /data-rule-field="valuesText"/);
+});
+
+test('optional rule name trims, omits key when blank, enforces 60-char limit and round-trips through drafts', () => {
+  const unnamed = make('极其');
+  assert.equal(Object.hasOwn(unnamed, 'name'), false);
+  assert.equal(createRuleDraft(unnamed).name, '');
+
+  const spaced = make('极其', '', { name: '   ' });
+  assert.equal(Object.hasOwn(spaced, 'name'), false);
+
+  const named = make('极其', '很', { name: '  程度副词  ' });
+  assert.equal(named.name, '程度副词');
+  assert.equal(createRuleDraft(named).name, '程度副词');
+  assert.equal(simpleRule(createRuleDraft(named), named).name, '程度副词');
+
+  const cleared = simpleRule({ ...createRuleDraft(named), name: '' }, named);
+  assert.equal(Object.hasOwn(cleared, 'name'), false);
+
+  assert.throws(() => make('极其', '', { name: 'a'.repeat(61) }), /规则名称最多 60 字/);
+  assert.equal(make('极其', '', { name: 'a'.repeat(60) }).name.length, 60);
+});
+
+test('rulesKey ignores rule name changes while staying sensitive to rule edits', () => {
+  const unnamed = { ...make('极其', '很'), id: 'r1' };
+  const base = { enabled: true, ruleExecution: 'review', ungroupedEnabled: true, ruleGroups: [], rules: [unnamed] };
+  const keyUnnamed = rulesKey(base);
+  const keyNamed = rulesKey({ ...base, rules: [{ ...unnamed, name: '程度词' }] });
+  const keyRenamed = rulesKey({ ...base, rules: [{ ...unnamed, name: '新名字' }] });
+  const keyChanged = rulesKey({ ...base, rules: [{ ...unnamed, find: '极度', name: '新名字' }] });
+
+  assert.equal(keyNamed, keyUnnamed);
+  assert.equal(keyRenamed, keyUnnamed);
+  assert.notEqual(keyChanged, keyUnnamed);
 });
