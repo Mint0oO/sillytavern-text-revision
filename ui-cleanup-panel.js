@@ -70,6 +70,7 @@ export function inspectCleanupFloors(c) {
 }
 
 export function scanCleanupFloors(c, snapshot, selection) {
+  c.assertIdle?.();
   const ctx = c.context();
   const settings = c.settings();
   ensureCleanupSettings(settings);

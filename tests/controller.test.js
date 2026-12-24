@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RevisionController, KEY, SaveConflictError, verifyChatSave } from '../controller.js';
-import { DEFAULT_RULES, ENGINE_VERSION, validateRule } from '../engine.js';
+import { DEFAULT_RULES, DEFAULT_RULE_GROUPS, ENGINE_VERSION, validateRule } from '../engine.js';
 import { createRuleDraft, simpleRule } from '../rule-editor.js';
 
 function fixture() {
@@ -16,8 +16,21 @@ test('fresh settings use simple regex rules without legacy template controls', (
   assert.equal(settings.enabled, true);
   assert.equal(settings.ruleExecution, 'review');
   assert.equal(settings.historyDetection, true);
-  assert.ok(settings.rules.length > 0);
+  assert.deepEqual(settings.ruleGroups, DEFAULT_RULE_GROUPS);
+  assert.ok(settings.ruleGroups.every(g => g.execution === 'inherit'));
+  assert.equal(settings.rules.length, DEFAULT_RULES.length);
   assert.ok(settings.rules.every(r => r.editorVersion === 1 && r.kind === 'regex' && r.execution === 'inherit'));
+});
+
+test('existing settings with rules but missing ruleGroups do not receive built-in groups', () => {
+  const f = fixture();
+  f.ctx.extensionSettings[KEY] = {
+    rules: [validateRule({ id: 'custom', kind: 'regex', find: '测试', remove: true, action: 'delete' })],
+  };
+  const settings = f.ctl.settings();
+  assert.deepEqual(settings.ruleGroups, []);
+  assert.equal(settings.rules.length, 1);
+  assert.equal(settings.rules[0].id, 'custom');
 });
 
 test('group switch excludes its rules and reopening restores individual rule choices', async () => {

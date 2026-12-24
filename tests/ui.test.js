@@ -347,9 +347,8 @@ test('review bar omits legend, exposes borderless floor/mode triggers when enabl
   ui.c.pendingSave = { kind: 'batch', chatKey: '[null,0,"c"]', status: 'diverged', items: [{ floorLabel: '1#', after: '新1' }, { floorLabel: '2#', after: '新2' }] };
   ui.review();
   assert.match(html, /tr-save-pending/);
-  assert.match(html, /resolve-pending-server/);
-  assert.match(html, /新1/);
-  assert.match(html, /新2/);
+  assert.match(html, /inspect-save/);
+  assert.match(html, /2 个楼层/);
 
   const settingsHtml = renderSettingsView(
     { enabled: true, autoScan: true, characterRevisionEnabled: true, historyDetection: true, collapseBlankLines: true, ruleExecution: 'review', extractEnabled: false, extractTags: [], excludeEnabled: true, excludeRules: [], appearance: 'minimal', theme: 'light', transparency: 5, palette: 'soft', showLauncher: false },

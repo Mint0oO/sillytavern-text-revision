@@ -12,7 +12,7 @@ export const glyph = name => `<svg viewBox="0 0 24 24" width="18" height="18" fi
 
 export const icon = (name, label, attrs) => button(glyph(name), `aria-label="${label}" class="tr-icon" ${attrs}`);
 
-export const dismissActions = new Set(['close', 'cancel-rule', 'cancel-import', 'cancel-scope', 'cancel-group', 'cancel-source', 'cancel-preset']);
+export const dismissActions = new Set(['close', 'defer-save', 'cancel-rule', 'cancel-import', 'cancel-scope', 'cancel-group', 'cancel-source', 'cancel-preset']);
 
 export function createSubmodal(parent, { id, title, closeLabel, closeAction, onClose, onCancel, onEvent }) {
   const modal = document.createElement('dialog');

@@ -427,20 +427,21 @@ test('verifyBatchChatSave classifies all 6 read-back states accurately', async t
   serverReply = [{ chat_metadata: { [KEY]: expectedMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '甲安静。', 'g1'), msg(2, 'u2', '乙冷静。', 'g2')];
   await verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true });
 
-  // 2. All before + base meta -> old
+  // 2. All before -> offer retry
   serverReply = [{ chat_metadata: { [KEY]: baseMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '甲极其安静。', 'g1'), msg(2, 'u2', '乙极度冷静。', 'g2')];
-  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'old');
+  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'unsaved');
 
-  // 3. Unknown server baseline -> diverged (never guess old!)
-  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: false }), e => e instanceof SaveConflictError && e.status === 'diverged');
+  // 3. Unknown history baseline does not obscure a verified old body
+  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: false }), e => e instanceof SaveConflictError && e.status === 'unsaved');
 
   // 4. Mixed new & old -> diverged
   serverReply = [{ chat_metadata: { [KEY]: expectedMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '甲安静。', 'g1'), msg(2, 'u2', '乙极度冷静。', 'g2')];
   await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'diverged');
 
-  // 5. All after but old metadata -> diverged
+  // 5. All after but old metadata -> report history separately
   serverReply = [{ chat_metadata: { [KEY]: baseMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '甲安静。', 'g1'), msg(2, 'u2', '乙冷静。', 'g2')];
-  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'diverged');
+  const confirmed = await verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true });
+  assert.equal(confirmed.historyMismatch, true);
 
   // 6. Third-party text -> diverged
   serverReply = [{ chat_metadata: { [KEY]: expectedMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '第三方修改', 'g1'), msg(2, 'u2', '乙冷静。', 'g2')];

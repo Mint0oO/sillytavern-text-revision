@@ -199,28 +199,35 @@ export function renderRulesList(all, f, execution = 'review', deletion = {}, set
 }
 
 export function renderBodyPresetMenu(presets = []) {
-  const canDelete = presets.length > 1;
   const items = presets.map(p => button(
-    `<span class="tr-menu-check" aria-hidden="true">${p.active ? '✓' : ''}</span><span class="tr-cleanup-rule-label">${esc(p.name)}</span>`,
-    `role="menuitem" class="tr-popover-item" data-action="switch-body-preset" data-preset-id="${esc(p.id)}" aria-pressed="${Boolean(p.active)}"`,
+    `<span class="tr-cleanup-rule-label">${esc(p.name)}</span><small>${p.ruleCount} 条</small>`,
+    `role="menuitemradio" class="tr-popover-item" data-action="switch-body-preset" data-preset-id="${esc(p.id)}" aria-checked="${Boolean(p.active)}"`,
   )).join('');
-  return `<div class="tr-inline-menu tr-preset-menu" role="menu" aria-label="规则预设">
-    ${items}
-    <div class="tr-menu-divider" role="separator"></div>
+  return `<div class="tr-inline-menu tr-preset-menu" role="menu" aria-label="选择规则预设">${items}</div>`;
+}
+
+export function renderPresetActions({ canDelete, hasUnsupported }) {
+  return `<div class="tr-inline-menu tr-preset-actions" role="menu" aria-label="管理规则预设">
     ${button('新建预设', 'role="menuitem" class="tr-popover-item" data-action="create-body-preset"')}
-    ${button('复制当前预设', 'role="menuitem" class="tr-popover-item" data-action="duplicate-body-preset"')}
+    ${button('复制预设', 'role="menuitem" class="tr-popover-item" data-action="duplicate-body-preset"')}
     ${button('重命名', 'role="menuitem" class="tr-popover-item" data-action="rename-body-preset"')}
+    <div class="tr-menu-divider" role="separator"></div>
+    ${button('导入预设', 'role="menuitem" class="tr-popover-item" data-action="import-preset"')}
+    ${hasUnsupported
+      ? button('备份旧规则', 'role="menuitem" class="tr-popover-item" data-action="export-rules-raw"')
+      : button('导出预设', 'role="menuitem" class="tr-popover-item" data-action="export-rules"')}
+    <div class="tr-menu-divider" role="separator"></div>
     ${button('删除预设', `role="menuitem" class="tr-popover-item" data-action="delete-body-preset"${canDelete ? '' : ' disabled'}`)}
   </div>`;
 }
 
-export function renderRulesMoreMenu({ hasRules = false, hasUnsupported = false } = {}) {
+export function renderRulesMoreMenu({ presetMode = false, hasRules = false, hasUnsupported = false } = {}) {
   return `<div class="tr-inline-menu tr-rules-more-menu" role="menu" aria-label="更多规则操作">
     ${button('新建分组', 'role="menuitem" class="tr-popover-item" data-action="new-group"')}
     ${button('批量删除', `role="menuitem" class="tr-popover-item" data-action="begin-rule-delete"${hasRules ? '' : ' disabled'}`)}
     <div class="tr-menu-divider" role="separator"></div>
-    ${button('导入规则', 'role="menuitem" class="tr-popover-item" data-action="import-rules"')}
-    ${hasUnsupported
+    ${button(presetMode ? '追加导入规则' : '导入规则', 'role="menuitem" class="tr-popover-item" data-action="import-rules"')}
+    ${presetMode ? '' : hasUnsupported
       ? button('备份旧规则', 'role="menuitem" class="tr-popover-item" data-action="export-rules-raw"')
       : button('导出规则', 'role="menuitem" class="tr-popover-item" data-action="export-rules"')}
   </div>`;
@@ -232,11 +239,16 @@ export function renderRulesView(all, f, execution = 'review', deletion = {}, set
   const executionStatus = isCharacterMode
     ? `<div class="tr-execution-status"><span>角色检测仅手动触发并人工审查</span></div>`
     : `<div class="tr-execution-status"><span>${ruleExecutionStatus(execution, settings)}</span><span class="tr-execution-hint" aria-hidden="true">可前往设置修改</span></div>`;
+  const presetName = settings.activeBodyPresetName || '默认预设';
+  const manageIcon = '<svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true"><path d="M2 5.5h3m4 0h7M2 12.5h7m4 0h3"/><circle cx="7" cy="5.5" r="2"/><circle cx="11" cy="12.5" r="2"/></svg>';
   const presetBtn = !isCharacterMode && !deleteMode && settings.showBodyPresets
-    ? button(esc(settings.activeBodyPresetName || '默认预设'), 'class="tr-bar-btn tr-preset-trigger" data-action="toggle-preset-menu" aria-haspopup="menu" aria-expanded="false" title="切换或管理规则预设"')
+    ? `<div class="tr-preset-tools">
+        ${button(esc(presetName), `class="tr-bar-btn tr-preset-trigger" data-action="toggle-preset-menu" aria-haspopup="menu" aria-expanded="false" title="选择规则预设 · ${esc(presetName)}"`)}
+        ${button(manageIcon, 'class="tr-bar-btn tr-preset-manage" data-action="toggle-preset-actions" aria-haspopup="menu" aria-expanded="false" aria-label="管理规则预设" title="管理规则预设"')}
+      </div>`
     : '';
   const ruleTools = deleteMode
     ? ''
     : `<div class="tr-rule-tools">${button('新增', 'class="tr-bar-btn" data-action="new-rule"')}${button('⋯', 'class="tr-bar-btn tr-rules-more-trigger" data-action="toggle-rules-more" aria-haspopup="menu" aria-expanded="false" aria-label="更多规则操作" title="更多规则操作"')}</div>`;
-  return `<div class="tr-bar ${deleteMode ? 'tr-rule-delete-bar' : ''}">${presetBtn}<div class="tr-rule-search"><input data-rule-filter="search" aria-label="搜索规则" placeholder="搜索规则" value="${esc(f.search)}">${button('×', `class="tr-search-clear" data-action="clear-rule-search" aria-label="清空搜索" title="清空搜索" ${f.search ? '' : 'disabled'}`)}</div>${ruleTools}</div>${executionStatus}<input id="tr-rule-import-file" type="file" accept=".json,application/json" hidden><div class="tr-rules-list">${renderRulesList(all, f, execution, deletion, settings)}</div>`;
+  return `<div class="tr-bar ${deleteMode ? 'tr-rule-delete-bar' : presetBtn ? 'tr-preset-bar' : ''}">${presetBtn}<div class="tr-rule-search"><input data-rule-filter="search" aria-label="搜索规则" placeholder="搜索规则" value="${esc(f.search)}">${button('×', `class="tr-search-clear" data-action="clear-rule-search" aria-label="清空搜索" title="清空搜索" ${f.search ? '' : 'disabled'}`)}</div>${ruleTools}</div>${executionStatus}<input id="tr-rule-import-file" type="file" accept=".json,application/json" hidden><div class="tr-rules-list">${renderRulesList(all, f, execution, deletion, settings)}</div>`;
 }

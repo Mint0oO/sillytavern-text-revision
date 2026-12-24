@@ -1,4 +1,4 @@
-import { DEFAULT_RULES, DEFAULT_EXCLUDE_TAGS, ENGINE_VERSION, applySelected, rebuild, ready, hasUnappliedManualEdits, newId, normalizeScope, scopeKey } from './engine.js';
+import { DEFAULT_RULES, DEFAULT_RULE_GROUPS, DEFAULT_EXCLUDE_TAGS, ENGINE_VERSION, applySelected, rebuild, ready, hasUnappliedManualEdits, newId, normalizeScope, scopeKey } from './engine.js';
 import { scanPrepared } from './scanner.js';
 import { HISTORY_FORMAT_VERSION, compactRound, boundHistory, migrateRounds, upsertRound, mergeBatchHistory, pinnedFloorKeys, stampReviewedMeta, hasReviewedFingerprints, restoreBase, restoreUndoGroups, textKey } from './history-store.js';
 import { effectiveRules, legacyPriorityValues, legacyPriorityRules, migrateRulePriorities } from './rule-groups.js';
@@ -145,7 +145,18 @@ function buildServerBody(c) {
   };
 }
 
-async function fetchServerChat(c) {
+async function fetchServerChat(c, retry = false) {
+  const key = chatKey(c);
+  try { return await readServerChat(c); }
+  catch (error) {
+    if (!retry) throw error;
+    await new Promise(resolve => setTimeout(resolve, 320));
+    if (chatKey(c) !== key) throw error;
+    return readServerChat(c);
+  }
+}
+
+async function readServerChat(c) {
   const { url, body } = buildServerBody(c);
   const response = await fetch(url, {
     method: 'POST', headers: c.getRequestHeaders(), cache: 'no-store', body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
@@ -196,13 +207,16 @@ export class RevisionController {
     this.context = getContext;
     this.verifySave = verifySave;
     this.verifyBatchSave = verifyBatchSave;
-    this.busy = false;
+    this._busy = false;
+    this.deferredDrafts = new Set();
     this.onChange = () => {};
     this.selectedId = null;
     this.detectionSequence = 0;
     this.detectionTasks = new WeakMap();
     this.writeTail = Promise.resolve();
-    this.pendingSave = this.loadPendingState();
+    this.pendingByChat = this.loadPendingState();
+    this.generation = null;
+    this.historyWarning = null;
     this.runtimeRounds = new Map();
     this.recordSaveError = null;
     // Runtime-only server baseline & persisted UID tracker (NEVER stored on round objects).
@@ -215,8 +229,9 @@ export class RevisionController {
     const c = this.context();
     c.extensionSettings[KEY] ??= {};
     const s = c.extensionSettings[KEY];
+    const isFresh = s.rules == null;
     s.rules ??= clone(DEFAULT_RULES);
-    s.ruleGroups ??= [];
+    s.ruleGroups ??= isFresh ? clone(DEFAULT_RULE_GROUPS) : [];
     s.ungroupedEnabled ??= true;
     s.characterRevisionEnabled ??= true;
     s.characterRules ??= [];
@@ -280,6 +295,8 @@ export class RevisionController {
     return this.serverBaseline;
   }
   resetBaseline(c = null) {
+    this.restoredChat = null;
+    this.recordSaveError = null;
     this.serverBaseline = { chatKey: null, meta: null, known: false };
     this.persistedUids = new Set();
     this.undoCleanup = null;
@@ -288,6 +305,10 @@ export class RevisionController {
   updateServerBaseline(c, meta, confirmedUids = []) {
     const key = chatKey(c);
     this.serverBaseline = { chatKey: key, meta: clone(meta ?? null), known: true };
+    if (sameJson(meta, c.chatMetadata?.[KEY])) {
+      this.deferredDrafts.delete(key);
+      this.cacheDeferredEdits(c, true);
+    }
     for (const uid of confirmedUids) if (uid) this.persistedUids.add(`${key}:${uid}`);
   }
   isUidPersisted(c, uid) {
@@ -304,6 +325,7 @@ export class RevisionController {
   }
   history() {
     const c = this.context();
+    this.restoreDeferredEdits(c);
     const metadata = c.chatMetadata?.[KEY];
     if (!metadata) return [];
     if (metadata.formatVersion !== HISTORY_FORMAT_VERSION) {
@@ -360,25 +382,30 @@ export class RevisionController {
     else this.runtimeRounds.set(round.id, round);
     return true;
   }
+  get pendingSave() { return this.pendingByChat.get(chatKey(this.context())) ?? null; }
+  set pendingSave(value) {
+    if (value) this.pendingByChat.set(value.chatKey, value);
+    else this.pendingByChat.delete(chatKey(this.context()));
+  }
   loadPendingState() {
+    const states = new Map();
     try {
-      const value = JSON.parse(sessionStorage.getItem('henge-pending-save-v1') || 'null');
-      if (!value?.chatKey) return null;
-      if ((value.kind === 'batch' || value.kind === 'cleanup') && Array.isArray(value.items)) return value;
-      if (typeof value.text === 'string' || Array.isArray(value.items)) return value;
-      return null;
-    } catch { return null; }
+      const raw = JSON.parse(sessionStorage.getItem('henge-pending-save-v1') || 'null');
+      for (const p of Array.isArray(raw) ? raw : [raw]) {
+        if (p?.chatKey && (typeof p.text === 'string' || Array.isArray(p.items))) states.set(p.chatKey, p);
+      }
+    } catch { /* Storage may be disabled. */ }
+    return states;
   }
   savePendingState() {
     try {
-      if (!this.pendingSave) sessionStorage.removeItem('henge-pending-save-v1');
-      else {
-        const p = this.pendingSave;
+      if (!this.pendingByChat.size) { sessionStorage.removeItem('henge-pending-save-v1'); return; }
+      const states = Array.from(this.pendingByChat.values(), p => {
         const serializable = {
           kind: p.kind ?? 'single',
           mode: p.mode ?? 'body',
           chatKey: p.chatKey,
-          status: p.status,
+          status: p.status, reason: p.reason,
           undo: Boolean(p.undo),
           scanId: p.scanId ?? null,
           operationId: p.operationId ?? null,
@@ -414,9 +441,12 @@ export class RevisionController {
             oldKeyExtra: it.oldKeyExtra,
           })) : undefined,
         };
-        sessionStorage.setItem('henge-pending-save-v1', JSON.stringify(serializable));
-      }
+        return serializable;
+      });
+      sessionStorage.setItem('henge-pending-save-v1', JSON.stringify(states.length === 1 ? states[0] : states));
+      for (const p of this.pendingByChat.values()) p.storageFailed = false;
     } catch {
+      for (const p of this.pendingByChat.values()) p.storageFailed = true;
       this.onChange({ type: 'pending-storage-failed' });
     }
   }
@@ -484,6 +514,7 @@ export class RevisionController {
     return left.message === right.message;
   }
   freshRound(target) {
+    this.restoreDeferredEdits(this.context());
     let messageId;
     try { messageId = this.resolveTarget(target, { allowEmpty: true }); } catch { return null; }
     const message = this.context().chat[messageId], uid = message.extra?.[KEY]?.id;
@@ -495,7 +526,7 @@ export class RevisionController {
   }
   assertIdle() {
     if (this.busy) throw new Error('正在保存，请稍候。');
-    if (this.pendingSave) throw new Error('上一笔保存尚未确认，请返回对应聊天并重新确认保存状态。');
+    if (this.pendingSave) throw new Error('本聊天的修改尚未确认，请打开「处理保存」选择保留的版本。');
   }
   target(round, expected = round?.expected, { allowEmpty = false } = {}) {
     const c = this.context();
@@ -607,16 +638,121 @@ export class RevisionController {
     return round;
   }
   saveSettings() { this.context().saveSettingsDebounced(); }
+  get busy() { return this._busy; }
+  set busy(value) {
+    this._busy = value;
+    if (!value && this.deferredDrafts.size) Promise.resolve().then(() => this.flushDeferredDraft());
+  }
+  flushDeferredDraft() {
+    const key = chatKey(this.context());
+    if (this.generation || this.busy || this.pendingSave || !this.deferredDrafts.delete(key)) return;
+    this.persistDraft().catch(() => {}); // persistDraft exposes the retry control.
+  }
+  // An in-progress generation may outlive the open chat. Store only hand edits.
+  cacheDeferredEdits(c, clear = false) {
+    const key = 'henge-deferred-edits:' + chatKey(c);
+    try {
+      if (typeof sessionStorage === 'undefined') return;
+      const rounds = clear ? [] : (c.chatMetadata?.[KEY]?.rounds ?? []).filter(r => hasUnappliedManualEdits(r.groups));
+      if (rounds.length) sessionStorage.setItem(key, JSON.stringify(rounds));
+      else sessionStorage.removeItem(key);
+    } catch {
+      this.onChange({ type: 'draft-storage-failed' });
+    }
+  }
+  restoreDeferredEdits(c) {
+    if (!hasActiveChat(c) || !c.chatMetadata || !c.chat?.length || this.busy) return;
+    const key = chatKey(c);
+    if (this.restoredChat?.key === key && this.restoredChat.metadata === c.chatMetadata) return;
+    if (this.pendingSave) return;
+    this.restoredChat = { key, metadata: c.chatMetadata };
+    let edits;
+    try { edits = JSON.parse(sessionStorage.getItem('henge-deferred-edits:' + key) || '[]'); }
+    catch { return; }
+    if (!Array.isArray(edits) || !edits.length) return;
+    this.ensureServerBaseline(c);
+    for (const r of edits) {
+      if (r?.chatKey !== key || !r.messageUid || !Array.isArray(r.groups)) continue;
+      const target = this._resolvePendingTarget(c, r);
+      const msg = target?.message;
+      if (!msg || messageRole(msg) !== r.role || messageVersionKey(msg) !== r.versionKey ||
+          !hasConsistentSwipe(msg) || textKey(msg.mes) !== r.expectedKey) continue;
+      const meta = c.chatMetadata[KEY] ??= { formatVersion: HISTORY_FORMAT_VERSION, rounds: [] };
+      const other = meta.rounds?.find(x => x.messageUid === r.messageUid && x.versionKey === r.versionKey);
+      if (other && (other.id !== r.id || other.expectedKey !== r.expectedKey || hasUnappliedManualEdits(other.groups))) continue;
+      msg.extra ??= {};
+      msg.extra[KEY] ??= { id: r.messageUid };
+      this.runtimeRounds.delete(r.id);
+      meta.rounds = upsertRound(meta.rounds ?? [], r);
+      meta.total = Math.max(meta.total ?? 0, r.number ?? 0);
+      this.deferredDrafts.add(key);
+    }
+  }
+  beginGeneration() {
+    const previous = this.generation;
+    if (previous) { clearTimeout(previous.timer); previous.finish(); }
+    let finish;
+    const done = new Promise(resolve => { finish = resolve; });
+    const key = chatKey(this.context());
+    this.generation = { key, done, finish };
+  }
+  generationRendered() {
+    const current = this.generation;
+    if (!current) return;
+    // Some hosts only report rendering. A render alone is not a write barrier.
+    clearTimeout(current.timer);
+    current.timer = setTimeout(() => {
+      const processor = this.context().streamingProcessor;
+      if (current !== this.generation) return;
+      const types = this.context().eventTypes ?? this.context().event_types;
+      if (processor?.isFinished || processor?.isStopped || (!processor && !types?.GENERATION_ENDED)) this.endGeneration();
+      else if (processor) this.generationRendered();
+    }, 1500);
+    current.timer.unref?.();
+  }
+  endGeneration() {
+    const previous = this.generation;
+    if (!previous) return;
+    this.generation = null;
+    clearTimeout(previous.timer);
+    previous.finish();
+    if (previous.key === chatKey(this.context())) this.flushDeferredDraft();
+  }
+  async waitForGeneration(key) {
+    while (this.generation?.key === key) {
+      const current = this.generation;
+      this.onChange({ type: 'waiting-generation' });
+      let timer;
+      try {
+        await Promise.race([current.done, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('仍在等待回复生成，修改已保留，稍后可再次应用。')), 30000);
+        })]);
+      } finally { clearTimeout(timer); }
+      if (key !== chatKey(this.context())) throw new DetectionCancelledError();
+    }
+  }
   enqueueWrite(operation, key = chatKey(this.context())) {
-    const next = this.writeTail.then(() => {
+    const next = this.writeTail.then(async () => {
+      if (this.generation?.key === key) await this.waitForGeneration(key);
       if (chatKey(this.context()) !== key) throw new DetectionCancelledError();
-      if (this.pendingSave) throw new Error('上一笔保存尚未确认，请返回对应聊天并重新确认保存状态。');
+      if (this.pendingSave) throw new Error('本聊天的修改尚未确认，请打开「处理保存」选择保留的版本。');
       return operation();
     });
     this.writeTail = next.catch(() => {});
     return next;
   }
+  _enqueueRecovery(operation) {
+    const next = this.writeTail.then(operation);
+    this.writeTail = next.catch(() => {});
+    return next;
+  }
   async persistDraft() {
+    if (this.generation?.key === chatKey(this.context()) && !this.pendingSave) {
+      this.deferredDrafts.add(chatKey(this.context()));
+      for (const round of [...this.runtimeRounds.values()]) this.syncRound(round, { mode: 'draft' });
+      this.cacheDeferredEdits(this.context());
+      return;
+    }
     if (this.pendingSave) throw new Error('上一笔保存尚未确认，暂不保存记录以免覆盖服务器正文。');
     try {
       const key = chatKey(this.context());
@@ -625,6 +761,9 @@ export class RevisionController {
         const c = this.context();
         await c.saveChat();
         if (chatKey(this.context()) !== key) throw new DetectionCancelledError();
+        if (this.generation?.key !== key && !this.deferredDrafts.has(key)) {
+          this.cacheDeferredEdits(c, true);
+        }
         this.serverBaseline.known = false;
       }, key);
       this.recordSaveError = null;
@@ -659,15 +798,45 @@ export class RevisionController {
     this.onChange();
     return true;
   }
+  adoptHistory(c, incoming, prior = c.chatMetadata[KEY]) {
+    const protectedRounds = (prior?.rounds ?? []).filter(r => hasUnappliedManualEdits(r.groups));
+    const next = clone(incoming ?? null);
+    if (protectedRounds.length) {
+      const ids = new Set(protectedRounds.map(r => r.id));
+      const history = next ?? { formatVersion: HISTORY_FORMAT_VERSION };
+      history.rounds = boundHistory([...(history.rounds ?? []).filter(r => !ids.has(r.id)), ...protectedRounds]);
+      history.total = Math.max(history.total ?? 0, prior.total ?? 0);
+      c.chatMetadata[KEY] = history;
+    } else if (next) c.chatMetadata[KEY] = next;
+    else delete c.chatMetadata[KEY];
+    this.runtimeRounds.clear();
+  }
+  noteHistoryMismatch(c, expected, server) {
+    // Keep the local undo record when only our save is missing. Other server history wins.
+    const actual = server.metadata?.[KEY];
+    if (actual && !sameJson(actual, server.previousMeta) && !sameJson(actual, expected)) {
+      this.adoptHistory(c, actual, expected);
+    } else if (expected) c.chatMetadata[KEY] = clone(expected);
+    this.historyWarning = { key: chatKey(c), message: '正文已保存，修订记录未完全同步，部分撤销可能不可用。' };
+  }
   async confirmPendingSave() {
     if (this.busy) throw new Error('正在处理保存确认，请稍候。');
     const pending = this.pendingSave;
     if (!pending || pending.chatKey !== chatKey(this.context())) throw new Error('当前聊天没有待确认的保存。');
+    this.busy = true;
+    this.onChange({ type: 'busy' });
+    try {
+      return await this._enqueueRecovery(() => this._confirmPendingSaveCore(pending));
+    } finally {
+      this.busy = false;
+      this.onChange();
+    }
+  }
+  async _confirmPendingSaveCore(pending = this.pendingSave) {
+    if (!pending || pending.chatKey !== chatKey(this.context())) throw new Error('当前聊天没有待确认的保存。');
     const startKey = pending.chatKey;
     const isMulti = (pending.kind === 'batch' || pending.kind === 'cleanup') && Array.isArray(pending.items);
     const kind = pending.kind === 'cleanup' ? 'cleanup' : isMulti ? 'batch' : 'single';
-    this.busy = true;
-    this.onChange({ type: 'busy' });
     const validateAllPhase1 = (liveC, items, modeLabel) => {
       const resolved = [];
       const seenMessages = new Set();
@@ -734,29 +903,36 @@ export class RevisionController {
       let serverData = null;
       if (isMulti) {
         if (!this.verifyBatchSave) throw new Error('当前环境不支持批量保存确认。');
-        serverData = await this.verifyBatchSave(c, pending, pending.expectedMeta, { serverBaseMeta: pending.serverBaseMeta, serverBaseMetaKnown: pending.serverBaseMetaKnown });
+        serverData = await this.verifyBatchSave(c, pending, pending.expectedMeta, { localPreMeta: pending.localPreMeta, serverBaseMeta: pending.serverBaseMeta, serverBaseMetaKnown: pending.serverBaseMetaKnown });
       } else {
-        pending.round ??= this.history().find(item => item.id === pending.identity?.id) ?? { chatKey: pending.chatKey, ...pending.identity };
+        pending.round ??= { chatKey: pending.chatKey, ...pending.identity };
         const mode = pending.mode ?? 'body';
         const res = await this.verifySave(c, pending.round, pending.text, pending.before, false, {
           mode,
           serverBaseMeta: pending.serverBaseMeta,
           serverBaseMetaKnown: pending.serverBaseMetaKnown,
           expectedMeta: pending.expectedMeta,
-          hadPersistedUid: pending.items?.[0]?.hadPersistedUid,
+          hadPersistedUid: pending.items?.[0]?.hadPersistedUid, localPreMeta: pending.localPreMeta,
         });
         serverData = res ?? null;
       }
-      if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
+      if (chatKey(this.context()) !== startKey || this.pendingSave !== pending) throw new DetectionCancelledError();
 
       const liveC = this.context();
       const items = pending.items ?? [];
       // Phase 1: Validate every target strictly before mutating any state.
       const resolved = validateAllPhase1(liveC, items, '对齐');
+      if (!items.length && pending.mode === 'review-status') {
+        try { this.target(pending.round, pending.text, { allowEmpty: true }); }
+        catch (error) { throw new SaveConflictError('diverged', error.message); }
+      }
 
       // Phase 2: Align local state with confirmed server state before releasing lock.
       if (serverData?.metadata) {
-        liveC.chatMetadata[KEY] = clone(serverData.metadata[KEY] ?? liveC.chatMetadata[KEY]);
+        if (!serverData.historyMismatch) {
+          if (serverData.metadata[KEY] == null) delete liveC.chatMetadata[KEY];
+          else liveC.chatMetadata[KEY] = clone(serverData.metadata[KEY]);
+        } else this.noteHistoryMismatch(liveC, pending.expectedMeta, serverData);
       } else if (pending.expectedMeta) {
         liveC.chatMetadata[KEY] = clone(pending.expectedMeta);
       }
@@ -766,7 +942,7 @@ export class RevisionController {
         if (item.messageUid) { msg.extra ??= {}; msg.extra[KEY] ??= {}; msg.extra[KEY].id = item.messageUid; }
         liveC.updateMessageBlock(liveIndex, msg);
       }
-      if (isMulti) this.runtimeRounds.clear();
+      this.runtimeRounds.clear();
       if (kind === 'cleanup') {
         if (pending.undo) {
           this.undoCleanup = null;
@@ -789,13 +965,13 @@ export class RevisionController {
         }
       }
       const confirmedUids = items.map(it => it.messageUid).filter(Boolean);
-      this.updateServerBaseline(liveC, liveC.chatMetadata?.[KEY] ?? null, confirmedUids);
+      this.updateServerBaseline(liveC, serverData?.metadata ? serverData.metadata[KEY] : liveC.chatMetadata?.[KEY], confirmedUids);
       this.pendingSave = null;
       this.savePendingState();
-      return { status: 'saved', kind, scanId: pending.scanId ?? null, plan: pending };
+      return { status: 'saved', kind, scanId: pending.scanId ?? null, plan: pending, historyMismatch: serverData?.historyMismatch };
     } catch (error) {
-      if (isDetectionCancelled(error)) throw error;
-      if (error instanceof SaveConflictError && error.status === 'old') {
+      if (isDetectionCancelled(error) || this.pendingSave !== pending) throw new DetectionCancelledError();
+      if (error instanceof SaveConflictError && error.status === 'old' && this.verifySave !== verifyChatSave) {
         if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
         const liveC = this.context();
         const items = pending.items ?? [];
@@ -836,80 +1012,239 @@ export class RevisionController {
           throw new Error('回滚时部分内容无法确认恢复，已保持冲突保护，请核对后选择以服务器为准。');
         }
         const metaAfter = liveC.chatMetadata?.[KEY] ?? null;
+        liveC.persistMetadata?.();
         if (pending.serverBaseMetaKnown) this.updateServerBaseline(liveC, pending.serverBaseMeta);
         else this.serverBaseline = { chatKey: startKey, meta: clone(metaAfter), known: false };
         this.pendingSave = null;
         this.savePendingState();
         return { status: 'old', kind, scanId: pending.scanId ?? null, plan: pending };
       }
-      if (error instanceof SaveConflictError && error.status === 'diverged') {
-        pending.status = 'diverged';
+      pending.status = error instanceof SaveConflictError ? (error.status === 'old' ? 'unsaved' : error.status) : pending.status === 'diverged' ? 'diverged' : 'unconfirmed';
+      pending.reason = error.message;
+      this.savePendingState();
+      throw error;
+    }
+  }
+  get supportsServerRecovery() { return this.verifySave === verifyChatSave; }
+
+  // Only allow a retry against the exact versions shown to the user.
+  async inspectPending() {
+    const p = this.pendingSave;
+    if (!p || !this.supportsServerRecovery) return null;
+    const { metadata, messages } = await fetchServerChat(this.context());
+    if (p !== this.pendingSave) throw new DetectionCancelledError();
+    const c = this.context();
+    const identity = p.identity ?? p.round;
+    const items = p.items?.length ? p.items : [{ ...identity, before: p.before, after: p.text, floorLabel: `${identity?.messageId}#` }];
+    const seen = new Set();
+    const rows = items.map(item => {
+      const local = this._resolvePendingTarget(c, item);
+      const remote = locateServerMessageForItem(messages, item);
+      const m = local?.message, saved = remote.message;
+      const sameVersion = msg => msg && (!item.role || messageRole(msg) === item.role) &&
+        (!item.swipeMode || detectSwipeMode(msg) === item.swipeMode) &&
+        swipeId(msg) === item.swipeId && messageVersionKey(msg) === item.versionKey &&
+        hasConsistentSwipe(msg, item.swipeId);
+      const aligned = !!(saved && m && local.index === remote.index && !seen.has(local.index));
+      if (aligned) seen.add(local.index);
+      const writable = aligned && sameVersion(m) && sameVersion(saved) &&
+        (m.mes === item.before || m.mes === item.after || m.mes === saved.mes) &&
+        (remote.state === 'found' || saved.mes === item.before) &&
+        (p.mode !== 'review-status' || saved.mes === item.before) &&
+        !isEditingInDom(local.index);
+      return { item, index: local?.index, aligned, writable, saved, local: m?.mes };
+    });
+    const meta = metadata[KEY] ?? null;
+    const safeHistory = [null, p.localPreMeta, p.expectedMeta, ...(p.serverBaseMetaKnown ? [p.serverBaseMeta] : [])].some(value => sameJson(meta, value));
+    const sameOtherFloors = messages.length === c.chat.length && messages.every((m, i) => {
+      if (seen.has(i)) return true;
+      const local = c.chat[i];
+      return local && messageRole(local) === messageRole(m) && messageVersionKey(local) === messageVersionKey(m) &&
+        local.mes === m.mes && sameJson(local.swipes, m.swipes) && local.extra?.[KEY]?.id === m.extra?.[KEY]?.id;
+    });
+    const safeChat = sameOtherFloors && messages.every((m, i) => {
+      const local = c.chat[i];
+      if (!local || messageRole(local) !== messageRole(m) || messageVersionKey(local) !== messageVersionKey(m)) return false;
+      if (!seen.has(i)) return true;
+      return sameJson(local.swipes?.filter((_, j) => j !== swipeId(local)), m.swipes?.filter((_, j) => j !== swipeId(m)));
+    });
+    const canRetry = !!p.expectedMeta && safeHistory && safeChat && rows.every(row => row.writable && row.item.messageUid && typeof row.item.after === 'string');
+    const changed = rows.some(({ saved, item }) => saved && saved.mes !== item.before && saved.mes !== item.after);
+    const reload = !sameOtherFloors || rows.some(row => !row.aligned);
+    const snapshot = JSON.stringify([meta, reload, rows.map(row => [row.index, row.local, row.saved, c.chat[row.index]?.swipes, c.chat[row.index]?.swipe_id])]);
+    return { pending: p, rows, changed, canRetry, snapshot, metadata, safeChat, reload };
+  }
+
+  async retryPendingSave(preview) {
+    const p = this.pendingSave;
+    if (this.busy || this.generation || !p || p !== preview?.pending) throw new Error('请在生成结束后重新核对。');
+    this.busy = true;
+    this.onChange({ type: 'busy' });
+    try {
+      return await this._enqueueRecovery(async () => {
+        const fresh = await this.inspectPending();
+        if (p !== this.pendingSave || this.generation || !fresh?.canRetry || fresh.snapshot !== preview.snapshot) {
+          throw new Error('正文或回复版本有变化，请重新核对后再保存。');
+        }
+        const c = this.context();
+        if (c.chat.some((_, index) => isEditingInDom(index))) throw new Error('请先完成酒馆中的编辑。');
+        const prevStatus = p.status;
+        const prevReason = p.reason;
+        const hadMeta = Object.hasOwn(c.chatMetadata, KEY);
+        const prevMeta = hadMeta ? clone(c.chatMetadata[KEY]) : undefined;
+        const hadTainted = Object.hasOwn(c.chatMetadata, 'tainted');
+        const prevTainted = hadTainted ? c.chatMetadata.tainted : undefined;
+        const rowBackups = fresh.rows.map(({ item, index }) => {
+          const msg = c.chat[index];
+          return {
+            item,
+            msg,
+            mes: msg.mes,
+            hadSwipes: Array.isArray(msg.swipes),
+            swipes: Array.isArray(msg.swipes) ? clone(msg.swipes) : undefined,
+            hadExtra: Object.hasOwn(msg, 'extra'),
+            extra: Object.hasOwn(msg, 'extra') ? clone(msg.extra) : undefined,
+            hadSwipeInfo: Object.hasOwn(msg, 'swipe_info'),
+            swipeInfo: Object.hasOwn(msg, 'swipe_info') ? clone(msg.swipe_info) : undefined,
+          };
+        });
+        const rollbackLocal = () => {
+          for (const snap of rowBackups) {
+            const { msg } = snap;
+            if (!msg) continue;
+            msg.mes = snap.mes;
+            if (snap.hadSwipes) msg.swipes = clone(snap.swipes);
+            else delete msg.swipes;
+            if (snap.hadExtra) msg.extra = clone(snap.extra);
+            else delete msg.extra;
+            if (snap.hadSwipeInfo) msg.swipe_info = clone(snap.swipeInfo);
+            else delete msg.swipe_info;
+            const liveIdx = c.chat?.indexOf?.(msg) ?? -1;
+            if (liveIdx >= 0) {
+              try { c.updateMessageBlock(liveIdx, msg); } catch {}
+            }
+          }
+          if (hadMeta) c.chatMetadata[KEY] = clone(prevMeta);
+          else delete c.chatMetadata[KEY];
+          if (hadTainted) c.chatMetadata.tainted = prevTainted;
+          else delete c.chatMetadata.tainted;
+          this.runtimeRounds.clear();
+        };
+        const checkStable = () => {
+          if (this.pendingSave !== p || this.generation || !sameJson(c.chatMetadata[KEY], p.expectedMeta) ||
+              fresh.rows.some(({ item, index }) => {
+                const msg = c.chat[index];
+                return msg?.extra?.[KEY]?.id !== item.messageUid || messageVersionKey(msg) !== item.versionKey ||
+                  msg.mes !== item.after || !hasConsistentSwipe(msg) || isEditingInDom(index);
+              })) throw new Error('保存期间聊天发生变化，已暂停写入，请重新核对。');
+        };
+        for (const { item, index } of fresh.rows) {
+          const msg = c.chat[index];
+          msg.mes = item.after;
+          if (Array.isArray(msg.swipes)) msg.swipes[item.swipeId] = item.after;
+          msg.extra ??= {};
+          msg.extra[KEY] ??= {};
+          msg.extra[KEY].id = item.messageUid;
+          if (p.mode !== 'review-status') {
+            delete msg.extra.token_count;
+            if (msg.swipe_info?.[item.swipeId]?.extra) delete msg.swipe_info[item.swipeId].extra.token_count;
+          }
+        }
+        c.chatMetadata[KEY] = clone(p.expectedMeta);
+        if (p.mode !== 'review-status') c.chatMetadata.tainted = true;
+        this.runtimeRounds.clear();
+        p.status = 'unconfirmed';
+        p.reason = '正在核对本次保存。';
         this.savePendingState();
-        throw new Error('服务器正文与本地修改均不同。请复制当前建议并在酒馆中核对，或选择以服务器正文为准并解除锁定。');
-      }
-      throw new Error(`仍无法确认服务器状态：${error.message}`);
+        for (const { index } of fresh.rows) c.updateMessageBlock(index, c.chat[index]);
+        let saveError = null;
+        try {
+          if (fresh.rows.some(({ item, saved }) => item.after !== saved.mes) || !sameJson(fresh.metadata[KEY], p.expectedMeta)) {
+            checkStable();
+            for (const { item, index, saved } of fresh.rows) {
+              if (item.after === saved.mes) continue;
+              for (const type of [c.eventTypes?.MESSAGE_EDITED, c.eventTypes?.MESSAGE_UPDATED]) {
+                if (type) await c.eventSource.emit(type, index);
+                checkStable();
+              }
+            }
+            try { await c.saveChat(); } catch (error) { saveError = error; p.reason = error.message; }
+          }
+        } catch (error) {
+          if (this.pendingSave === p) {
+            rollbackLocal();
+            p.status = prevStatus;
+            p.reason = error.message;
+            this.savePendingState();
+          }
+          throw error;
+        }
+        if (p !== this.pendingSave) throw new DetectionCancelledError();
+        try {
+          return await this._confirmPendingSaveCore(p);
+        } catch (error) {
+          if (this.pendingSave === p && error instanceof SaveConflictError && (error.status === 'unsaved' || error.status === 'old')) {
+            rollbackLocal();
+          }
+          if (saveError && this.pendingSave === p && error.message && !(error instanceof SaveConflictError)) {
+            p.status = 'unconfirmed';
+            p.reason = saveError.message || prevReason || error.message;
+            this.savePendingState();
+          }
+          throw error;
+        }
+      });
     } finally {
       this.busy = false;
       this.onChange();
     }
   }
-  async resolvePendingWithServer() {
-    if (this.busy) throw new Error('正在处理，请稍候。');
+
+  async resolvePendingWithServer(preview) {
+    if (this.busy || this.generation) throw new Error('请等待本次保存或生成完成。');
     const pending = this.pendingSave;
-    if (!pending || pending.chatKey !== chatKey(this.context())) throw new Error('当前聊天没有待解除的保存冲突。');
-    const startKey = pending.chatKey;
+    if (!pending) throw new Error('当前聊天没有待处理的保存。');
     this.busy = true;
     this.onChange({ type: 'busy' });
     try {
-      const c = this.context();
-      const { metadata, messages } = await fetchServerChat(c);
-      if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
-      const items = pending.items ?? [];
-      const alignPairs = [];
-      let canAlign = items.length > 0 && messages.length === c.chat.length;
-      if (canAlign) {
-        for (const item of items) {
-          const found = locateServerMessageForItem(messages, item);
-          const localFound = this._resolvePendingTarget(c, item);
-          if (found.state === 'missing' || found.state === 'ambiguous' || !localFound) { canAlign = false; break; }
-          if (item.role && messageRole(found.message) !== item.role) { canAlign = false; break; }
-          alignPairs.push({ found, localFound });
+      return await this._enqueueRecovery(async () => {
+        const fresh = await this.inspectPending();
+        if (!fresh || pending !== this.pendingSave || this.generation ||
+            (preview && (preview.pending !== pending || preview.snapshot !== fresh.snapshot))) {
+          throw new Error('聊天内容已变化，请重新核对。');
         }
-      }
-      let reloaded = false;
-      if (canAlign) {
-        for (const { found, localFound } of alignPairs) {
-          const localMsg = localFound.message;
-          localMsg.mes = found.message.mes;
-          if (Array.isArray(found.message.swipes)) localMsg.swipes = clone(found.message.swipes);
-          else if (found.message.swipes === undefined) delete localMsg.swipes;
-          if (found.message.extra && typeof found.message.extra === 'object') {
-            if (found.message.extra[KEY] !== undefined) { localMsg.extra ??= {}; localMsg.extra[KEY] = clone(found.message.extra[KEY]); }
-            else if (localMsg.extra?.[KEY]) delete localMsg.extra[KEY];
+        const c = this.context();
+        const reloaded = fresh.reload;
+        const prior = c.chatMetadata[KEY];
+        if (c.chat.some((_, i) => isEditingInDom(i))) throw new Error('请先完成酒馆中的编辑。');
+        if (reloaded) {
+          const group = c.groupId !== undefined && c.groupId !== null && c.groupId !== false;
+          if (group && typeof c.openGroupChat === 'function') await c.openGroupChat(c.groupId, c.chatId);
+          else if (!group && typeof c.openCharacterChat === 'function') await c.openCharacterChat(c.chatId);
+          else throw new Error('楼层位置已变化，请重新载入该聊天后再处理。');
+          if (pending !== this.pendingSave) throw new DetectionCancelledError();
+          const check = await this.inspectPending();
+          if (pending !== this.pendingSave || !check?.safeChat || check.rows.some(r => r.local !== r.saved?.mes)) {
+            throw new Error('当前聊天与酒馆保存的版本仍不同，请核对后再处理。');
           }
-          c.updateMessageBlock(localFound.index, localMsg);
-        }
-      }
-      if (!canAlign) {
-        const group = c.groupId !== undefined && c.groupId !== null && c.groupId !== false;
-        if (group && typeof c.openGroupChat === 'function') {
-          await c.openGroupChat(c.groupId, c.chatId);
-          reloaded = true;
-        } else if (!group && typeof c.openCharacterChat === 'function') {
-          await c.openCharacterChat(c.chatId);
-          reloaded = true;
         } else {
-          c.chat = messages.map(m => clone(m));
-          reloaded = true;
+          for (const { index, saved } of fresh.rows) {
+            const local = c.chat[index];
+            for (const key of ['mes','swipes','swipe_id','swipe_info','send_date','gen_started','gen_finished','extra']) {
+              if (Object.hasOwn(saved, key)) local[key] = clone(saved[key]);
+              else delete local[key];
+            }
+            c.updateMessageBlock(index, local);
+          }
+          if (pending.hadTainted) c.chatMetadata.tainted = pending.oldTainted;
+          else delete c.chatMetadata.tainted;
         }
-      }
-      if (metadata[KEY] === undefined) delete this.context().chatMetadata[KEY];
-      else this.context().chatMetadata[KEY] = clone(metadata[KEY]);
-      this.runtimeRounds.clear();
-      this.resetBaseline(this.context());
-      this.pendingSave = null;
-      this.savePendingState();
-      return { reloaded };
+        this.adoptHistory(this.context(), reloaded ? this.context().chatMetadata[KEY] : fresh.metadata[KEY], prior);
+        this.resetBaseline(this.context());
+        this.pendingSave = null;
+        this.savePendingState();
+        return { reloaded };
+      });
     } finally {
       this.busy = false;
       this.onChange();
@@ -953,7 +1288,9 @@ export class RevisionController {
         }
         if (!restoreMessageFields(m, item.swipeId, item, item.after, { rollbackUid })) clean = false;
         const idx = c.chat?.indexOf?.(m);
-        try { c.updateMessageBlock(idx >= 0 ? idx : item.messageId, m); } catch { clean = false; }
+        if (idx >= 0) {
+          try { c.updateMessageBlock(idx, m); } catch { clean = false; }
+        }
       }
       if (expectedMeta === null || sameJson(c.chatMetadata?.[KEY] ?? null, expectedMeta)) {
         if (preMeta === null) delete c.chatMetadata[KEY];
@@ -1012,8 +1349,9 @@ export class RevisionController {
           serverBaseMeta,
           serverBaseMetaKnown,
           expectedMeta,
-          hadPersistedUid: this.isUidPersisted(nowC, round.messageUid),
+          hadPersistedUid: this.isUidPersisted(nowC, round.messageUid), localPreMeta,
         });
+        if (chatKey(this.context()) !== round.chatKey) throw new Error('已切换聊天，返回后核对审阅状态。');
         this.updateServerBaseline(nowC, nowC.chatMetadata?.[KEY] ?? null, [round.messageUid]);
       }, round.chatKey);
     } catch (error) {
@@ -1041,6 +1379,7 @@ export class RevisionController {
           this.savePendingState();
         }
       } else if (marked) {
+        if (error.status === 'unsaved' && chatKey(this.context()) === round.chatKey) restore();
         this.pendingSave = {
           kind: 'single',
           mode: 'review-status',
@@ -1048,7 +1387,7 @@ export class RevisionController {
           round,
           text: round.expected,
           before: round.expected,
-          status: error instanceof SaveConflictError && error.status === 'diverged' ? 'diverged' : 'unconfirmed',
+          status: error instanceof SaveConflictError ? error.status : 'unconfirmed', reason: error.message,
           localPreMeta,
           serverBaseMeta,
           serverBaseMetaKnown,
@@ -1203,14 +1542,16 @@ export class RevisionController {
 
           saveStarted = true;
           await liveC.saveChat();
-          await this.verifySave(liveC, round, m.mes, before, false, {
+          const confirmed = await this.verifySave(liveC, round, copy.expected, before, false, {
             mode: 'body',
             serverBaseMeta,
             serverBaseMetaKnown,
             expectedMeta,
-            hadPersistedUid,
+            hadPersistedUid, localPreMeta,
           });
-          this.updateServerBaseline(liveC, liveC.chatMetadata?.[KEY] ?? null, [round.messageUid]);
+          if (chatKey(this.context()) !== round.chatKey) throw new Error('已切换聊天，返回后核对保存结果。');
+          if (confirmed?.historyMismatch) this.noteHistoryMismatch(liveC, expectedMeta, confirmed);
+          this.updateServerBaseline(liveC, confirmed?.metadata ? confirmed.metadata[KEY] : liveC.chatMetadata?.[KEY], [round.messageUid]);
           return changed;
         } catch (error) {
           if (isDetectionCancelled(error)) {
@@ -1228,9 +1569,10 @@ export class RevisionController {
               this.savePendingState();
             }
           } else if (wroteBody) {
+            if (error.status === 'unsaved' && chatKey(this.context()) === round.chatKey) rollback();
             this.pendingSave = {
               kind: 'single', mode: 'body', chatKey: round.chatKey, round, text: copy.expected, before, undo,
-              status: error instanceof SaveConflictError && error.status === 'diverged' ? 'diverged' : 'unconfirmed',
+              status: error instanceof SaveConflictError ? error.status : 'unconfirmed', reason: error.message,
               localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, hadTainted, oldTainted,
               items: [item], restore: rollback,
             };
@@ -1410,12 +1752,15 @@ export class RevisionController {
 
           saveStarted = true;
           await liveC.saveChat();
+          let confirmed;
           if (this.verifyBatchSave) {
-            await this.verifyBatchSave(liveC, { items: resolvedItems }, expectedMeta, { serverBaseMeta, serverBaseMetaKnown });
+            confirmed = await this.verifyBatchSave(liveC, { items: resolvedItems }, expectedMeta, { serverBaseMeta, serverBaseMetaKnown, localPreMeta });
           } else {
             throw new Error('当前环境未配置批量保存校验器。');
           }
-          this.updateServerBaseline(liveC, liveC.chatMetadata?.[KEY] ?? null, resolvedItems.map(it => it.messageUid));
+          if (chatKey(this.context()) !== targetChatKey) throw new Error('已切换聊天，返回后核对保存结果。');
+          if (confirmed?.historyMismatch) this.noteHistoryMismatch(liveC, expectedMeta, confirmed);
+          this.updateServerBaseline(liveC, confirmed?.metadata ? confirmed.metadata[KEY] : liveC.chatMetadata?.[KEY], resolvedItems.map(it => it.messageUid));
           if (typeof onConfirmed === 'function') onConfirmed(resolvedItems);
           return { changed: resolvedItems.length, plan: { kind, scanId, operationId, undo, items: resolvedItems } };
         } catch (error) {
@@ -1434,9 +1779,10 @@ export class RevisionController {
               this.savePendingState();
             }
           } else if (wroteBody) {
+            if (error.status === 'unsaved' && chatKey(this.context()) === targetChatKey) runRollback();
             this.pendingSave = {
               kind, mode: 'body', chatKey: targetChatKey, scanId, operationId, cleanupSummary, undo,
-              status: error instanceof SaveConflictError && error.status === 'diverged' ? 'diverged' : 'unconfirmed',
+              status: error instanceof SaveConflictError ? error.status : 'unconfirmed', reason: error.message,
               localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, hadTainted, oldTainted,
               items: resolvedItems, restore: runRollback,
             };
@@ -1722,13 +2068,15 @@ export class RevisionController {
 }
 
 export async function verifyChatSave(c, round, text, before, requireRecord = false, options = {}) {
-  const { metadata, messages } = await fetchServerChat(c);
-  const expectedRecord = c.chatMetadata?.[KEY]?.rounds?.find(item => item.id === round.id);
+  const captured = Object.hasOwn(options, 'expectedMeta');
+  const { metadata, messages } = await fetchServerChat(c, captured);
+  const expectedMeta = captured ? options.expectedMeta : c.chatMetadata?.[KEY];
+  const expectedRecord = expectedMeta?.rounds?.find(item => item.id === round.id);
   const savedRecord = metadata?.[KEY]?.rounds?.find(item => item.id === round.id);
   const recordMatches = Boolean(expectedRecord && savedRecord) &&
     sameJson(savedRecord, expectedRecord) &&
-    sameJson(expectedRecord, compactRound(round)) &&
-    sameJson(metadata?.[KEY], c.chatMetadata?.[KEY]);
+    (captured || sameJson(expectedRecord, compactRound(round))) &&
+    sameJson(metadata?.[KEY], expectedMeta);
   if (requireRecord) {
     if (!recordMatches) throw new SaveConflictError('old', '服务器尚未保存这次检测记录或草稿状态。');
     return { metadata, messages };
@@ -1760,7 +2108,8 @@ export async function verifyChatSave(c, round, text, before, requireRecord = fal
   const m = loc.message;
   if (loc.state === 'found_no_uid') {
     const canOldNoUid = !options.hadPersistedUid && m.mes === before && hasConsistentSwipe(m, round.swipeId, before);
-    if (canOldNoUid && serverMetaMatchesBase) throw new SaveConflictError('old', '服务器尚未保存这次修改。');
+    if (!captured && canOldNoUid && serverMetaMatchesBase) throw new SaveConflictError('old', '服务器尚未保存这次修改。');
+    if (captured && canOldNoUid) throw new SaveConflictError('unsaved', '酒馆仍保留原文，修改尚未保存。');
     throw new SaveConflictError('diverged', '服务器消息身份已变化。');
   }
   if (round.role && messageRole(m) !== round.role) {
@@ -1779,6 +2128,7 @@ export async function verifyChatSave(c, round, text, before, requireRecord = fal
       throw new SaveConflictError('diverged', '服务器正文已变化。');
     }
     if (recordMatches) return { metadata, messages };
+    if (captured) throw new SaveConflictError('unsaved', '正文未变，完成审阅的标记尚未保存。');
     if (serverMetaMatchesBase) throw new SaveConflictError('old', '服务器尚未保存这次审阅状态。');
     throw new SaveConflictError('diverged', '服务器历史记录已分歧。');
   }
@@ -1786,22 +2136,23 @@ export async function verifyChatSave(c, round, text, before, requireRecord = fal
   // mode === 'body'
   if (m.mes === text && hasConsistentSwipe(m, sid, text)) {
     if (recordMatches) return { metadata, messages };
+    if (captured) return { metadata, messages, historyMismatch: true, previousMeta: options.localPreMeta };
     throw new SaveConflictError('diverged', '服务器已保存新正文，但历史记录不一致或缺失。');
   }
   if (m.mes === before && hasConsistentSwipe(m, sid, before)) {
+    if (captured) throw new SaveConflictError('unsaved', '酒馆仍保留原文，修改尚未保存。');
     if (serverMetaMatchesBase) throw new SaveConflictError('old', '服务器仍是另一版正文。');
     throw new SaveConflictError('diverged', '服务器正文仍是旧稿，但历史元数据不一致。');
   }
   throw new SaveConflictError('diverged', '服务器正文或回复版本存在分歧。');
 }
 
-export async function verifyBatchChatSave(c, plan, expectedMeta, { serverBaseMeta, serverBaseMetaKnown = false } = {}) {
-  const { metadata, messages } = await fetchServerChat(c);
+export async function verifyBatchChatSave(c, plan, expectedMeta, { localPreMeta } = {}) {
+  const { metadata, messages } = await fetchServerChat(c, true);
   const items = plan?.items ?? [];
   if (!items.length) return { metadata, messages };
   const serverMeta = metadata?.[KEY] ?? null;
   const metaIsExpected = sameJson(serverMeta, expectedMeta ?? null);
-  const metaIsBase = Boolean(serverBaseMetaKnown) && sameJson(serverMeta, serverBaseMeta ?? null);
 
   let allAfter = true, allBefore = true;
   for (const item of items) {
@@ -1828,7 +2179,7 @@ export async function verifyBatchChatSave(c, plan, expectedMeta, { serverBaseMet
       throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器正文已出现第三方修改。`);
     }
   }
-  if (allAfter && metaIsExpected) return { metadata, messages };
-  if (allBefore && metaIsBase) throw new SaveConflictError('old', '服务器仍为修改前旧稿。');
+  if (allAfter) return { metadata, messages, historyMismatch: !metaIsExpected, previousMeta: localPreMeta };
+  if (allBefore) throw new SaveConflictError('unsaved', '酒馆仍保留修改前的正文，本次修改尚未保存。');
   throw new SaveConflictError('diverged', '服务器与本地保存状态出现混合或元数据分歧。');
 }

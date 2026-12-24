@@ -25,33 +25,131 @@ function renderReviewBar(ui, { count = 0, fieldCount = 0, floor = -1, floorInter
   const metaHtml = ui.capabilities?.floorSwitcher
     ? `<div class="tr-review-meta"><span title="字段按可独立修订的句段计数">${count}处问题/${fieldCount}字段</span>${floorHtml}</div>`
     : `<span title="字段按可独立修订的句段计数">${count}处问题/${fieldCount}字段${showFloor ? `　${floor}#` : ''}</span>`;
-  const actionsHtml = ui.capabilities?.batchReview
+  const actionsHtml = ui.capabilities?.batchReview || ui.capabilities?.cleanup
     ? `<div class="tr-review-actions">${renderModeButton(ui, { disabled: modeDisabled })}${button(scanLabel, `class="tr-bar-btn" data-action="${scanAction}"${scanDisabled ? ' disabled' : ''}`)}</div>`
     : button(scanLabel, `data-action="${scanAction}"${scanDisabled ? ' disabled' : ''}`);
   return `<div class="tr-review-bar">${metaHtml}${actionsHtml}</div>`;
 }
 
+function pendingItems(p) {
+  const id = (p.round ?? p.identity)?.messageId;
+  return p.items?.length ? p.items : [{ floorLabel: id >= 0 ? `${id}#` : '本楼层', after: p.text, before: p.before }];
+}
+
+function pendingTitle(p, preview, error = '') {
+  const items = pendingItems(p);
+  const target = items.length > 1 ? `${items.length} 个楼层`
+    : /^\d+#$/.test(items[0].floorLabel) ? `第 ${items[0].floorLabel.slice(0, -1)} 楼` : '当前楼层';
+  if (error) return '暂时无法核对保存结果';
+  if (preview?.reload) return '聊天内容有变化';
+  if (preview?.changed) return `${target}内容有冲突`;
+  if (p.status === 'unsaved') return p.mode === 'review-status' ? `${target}的审阅状态没存上` : `${target}的修改没存上`;
+  return `${target}的保存结果待确认`;
+}
+
 export function renderPendingSaveBanner(ui) {
-  const pending = ui.c?.pendingSave;
-  if (!pending) return '';
+  const p = ui.c?.pendingSave;
+  if (!p) return '';
   const ctx = ui.c.context?.();
-  const currentKey = ctx ? chatKey(ctx) : null;
-  if (currentKey !== null && pending.chatKey !== currentKey) {
-    return '<div class="tr-save-pending" role="alert"><span>另一个聊天仍有未确认的保存，请返回对应聊天处理。</span></div>';
+  if (ctx && p.chatKey !== chatKey(ctx)) return '';
+  const view = button('处理保存', 'data-action="inspect-save"');
+  return `<div class="tr-save-pending" role="status"><span>${esc(pendingTitle(p))}</span>${view}</div>`;
+}
+
+export function recoveryOptions(p, preview, error = '', retryFailed = false) {
+  const rows = preview?.rows ?? pendingItems(p).map(item => ({ item }));
+  const reload = preview?.reload;
+  const isReview = p.mode === 'review-status';
+  const blocked = preview && !preview.canRetry;
+  const alreadyApplied = preview?.rows?.length && rows.every(({ item, saved }) => saved?.mes === item.after);
+  const message = error ? '暂时没能读到酒馆里的内容。可以稍后点「重新核对」再确认。'
+    : reload ? '其他楼层或顺序已变化，需要先重载聊天（会放弃这段聊天里未保存的修改）。'
+    : blocked ? '楼层、回复版本或记录发生了变化，不能直接覆盖。请核对后选择保留酒馆里的内容。'
+    : preview?.changed ? '酒馆里的正文和你的修改稿不一样，请选一个保留；也可以先关闭，稍后再决定。'
+    : isReview ? '正文没变，点「重新保存」即可补存已审阅标记。'
+    : alreadyApplied ? '酒馆正文已经是修改后的内容，只需再核对一下修订记录。'
+    : retryFailed ? '刚才仍未保存成功，你的修改稿还留着。可以再试一次，或先关闭，稍后可点「处理保存」继续。'
+    : p.status === 'unsaved' ? '酒馆里还是原文，你的修改稿还留着，没有丢。'
+    : '你的修改稿还留着，可以再核对一次，或以酒馆里的正文为准。';
+  const compare = rows.map(({ item, saved, local }) => {
+    const field = (label, text) => `<label>${label}<textarea readonly rows="4">${esc(text ?? '')}</textarea></label>`;
+    const third = local != null && local !== item.before && local !== item.after && local !== saved?.mes;
+    const label = rows.length > 1 ? `${esc(item.floorLabel || '本楼层')} · ` : '';
+    const compareNow = rows.length === 1 && (preview?.changed || third || p.storageFailed);
+    return `<details class="tr-decision-details" ${compareNow ? 'open' : ''}>
+      <summary>${label}${saved ? '对比正文' : '查看本地修改'}</summary>
+      ${saved ? field('酒馆当前正文', saved.mes) : field('修改前', item.before)}
+      ${third ? field('本地当前正文', local) : ''}${field('本次修改稿', item.after)}
+    </details>`;
+  }).join('');
+  const retry = preview?.canRetry;
+  const primary = retry ? button(preview.changed ? '使用修改稿' : '重新保存', 'class="tr-primary" data-action="retry-pending"')
+    : button('重新核对', 'class="tr-primary" data-action="confirm-save"');
+  const useServer = !error ? button(reload ? '重载聊天' : isReview ? '不保存标记' : '保留酒馆版本', 'data-action="resolve-pending-server"') : '';
+  const warning = p.storageFailed ? '<p role="alert" class="tr-decision-note tr-attention">浏览器暂存失败，刷新前请先保存或复制修改稿。</p>' : '';
+  const reason = error || (!preview?.canRetry && p.reason);
+  const details = reason ? `<details class="tr-decision-details"><summary>查看原因</summary><p>${esc(reason)}</p></details>` : '';
+  return `${warning}<p class="tr-decision-note">${esc(message)}</p>${isReview && !preview?.changed ? '' : compare}${details}
+    <div class="tr-decision-actions">${button('先关闭', 'data-action="defer-save"')}${useServer}${primary}</div>`;
+}
+
+export async function showRecovery(ui, { recheck = false, retryFailed = false, error: initialError = '' } = {}) {
+  const p = ui.c.pendingSave;
+  if (!p || ui.c.busy || !ui.dialog.open) return;
+  const modal = ui.recoveryModal;
+  if (!initialError && ui.recoveryChecking === p && modal.open) return;
+  ui.promptedSave = p;
+  ui.say('');
+  const body = modal.querySelector('.tr-modal-body');
+  const ticket = ui.recoveryTicket = {};
+  ui.savePreview = null;
+  const display = (preview, error = '') => {
+    modal.querySelector('h3').textContent = retryFailed && preview?.canRetry && !preview.changed ? '重试后仍未保存' : pendingTitle(p, preview, error);
+    body.innerHTML = recoveryOptions(p, preview, error, retryFailed);
+  };
+  if (initialError) {
+    display(null, initialError);
+    if (!modal.open) modal.showModal();
+    return;
   }
-  const items = Array.isArray(pending.items) && pending.items.length
-    ? pending.items
-    : (typeof pending.text === 'string' ? [{ floorLabel: pending.round?.messageId >= 0 ? `${pending.round.messageId}#` : '本楼层', after: pending.text }] : []);
-  const copies = items.length
-    ? `<details><summary>复制本地修改${items.length > 1 ? `（${items.length} 层）` : ''}</summary>${items.map(it => `<label>${esc(it.floorLabel || '修改稿')}<textarea readonly rows="3">${esc(it.after ?? '')}</textarea></label>`).join('')}</details>`
-    : '';
-  const msg = pending.status === 'diverged'
-    ? '服务器正文发生冲突，请在酒馆中核对。'
-    : '保存结果尚未确认，当前修改暂不能继续应用。';
-  const resolveBtn = pending.status === 'diverged' && typeof ui.c.resolvePendingWithServer === 'function'
-    ? button('以服务器正文为准并解除锁定', 'data-action="resolve-pending-server"')
-    : '';
-  return `<div class="tr-save-pending" role="alert"><span>${msg}</span><div>${button('重新确认', 'data-action="confirm-save"')}${resolveBtn}</div>${copies}</div>`;
+  ui.recoveryChecking = p;
+  modal.querySelector('h3').textContent = '正在核对保存结果…';
+  body.innerHTML = button('先关闭', 'data-action="defer-save"');
+  if (!modal.open) modal.showModal();
+  const active = () => ui.recoveryTicket === ticket && modal.open && ui.dialog.open && ui.c.pendingSave === p;
+  try {
+    if (recheck || p.status === 'unconfirmed') {
+      try {
+        const result = await ui.c.confirmPendingSave();
+        finishRecovery(ui, result);
+        return;
+      } catch (error) {
+        if (!active()) return;
+        if (p.status === 'unconfirmed') {
+          display(null, error.message);
+          return;
+        }
+      }
+    }
+    if (!active()) return;
+    try {
+      const preview = await ui.c.inspectPending();
+      if (!active()) return;
+      ui.savePreview = preview;
+      display(preview);
+    } catch (error) {
+      if (active()) display(null, error.message);
+    }
+  } finally {
+    if (ui.recoveryTicket === ticket) ui.recoveryChecking = null;
+  }
+}
+
+function finishRecovery(ui, result) {
+  ui.recoveryModal?.close();
+  if (result?.kind === 'batch' || result?.kind === 'cleanup') ui.onBatchPendingConfirmed?.(result);
+  ui.render();
+  ui.say(result?.status === 'old' ? '酒馆仍是原文，已恢复修改建议。' : '已确认保存。');
 }
 
 export function renderReviewPanel(ui) {
@@ -108,7 +206,7 @@ export function renderReviewPanel(ui) {
     ? `<details class="tr-stale-drafts"><summary>${stale.length} 份旧草稿需人工核对</summary>${stale.map(d => `<div class="tr-stale-draft-item"><label>旧草稿<textarea readonly rows="3">${esc(d.text)}</textarea></label>${button('放弃此旧草稿', `data-action="discard-stale-draft" data-draft-key="${esc(d.key)}"`)}</div>`).join('')}</details>`
     : '';
   const uneditableEdits = !editable && hasUnappliedManualEdits(r.groups)
-    ? `<div class="tr-save-pending"><span>当前记录已不可编辑，但仍有未应用的手改内容占用保护容量。</span>${button('放弃未应用手改', `data-action="discard-round-edits" data-round-id="${esc(r.id)}"`)}<details><summary>复制未应用手改</summary>${r.groups.filter(g => ((g.manual && g.draft != null) || g.userEdited) && ready(g)).map(g => `<textarea readonly rows="2">${esc(proposal(g))}</textarea>`).join('')}</details></div>`
+    ? `<div class="tr-save-pending"><span>当前记录已过期，还有未应用的手动修改。可以先复制保留，或直接放弃。</span>${button('放弃未应用手改', `data-action="discard-round-edits" data-round-id="${esc(r.id)}"`)}<details><summary>复制未应用手改</summary>${r.groups.filter(g => ((g.manual && g.draft != null) || g.userEdited) && ready(g)).map(g => `<textarea readonly rows="2">${esc(proposal(g))}</textarea>`).join('')}</details></div>`
     : '';
   const recordFailure = ui.c.recordSaveError ? `<div class="tr-save-pending">检测记录尚未可靠保存。${button('重试保存记录', 'data-action="retry-record-save"')}</div>` : '';
   const barHtml = renderReviewBar(ui, {
@@ -280,22 +378,32 @@ export async function handleReviewClick(ui, data, b, e) {
   }
   switch (data.action) {
     case 'retry-record-save': await ui.c.persistDraft(); ui.render(); ui.say('检测记录已重新提交保存。'); return true;
-    case 'confirm-save': {
-      const result = await ui.c.confirmPendingSave();
-      const status = typeof result === 'string' ? result : result?.status;
-      if (result?.kind === 'batch' && status === 'saved') {
-        ui.onBatchPendingConfirmed?.(result);
+    case 'inspect-save': await showRecovery(ui); return true;
+    case 'confirm-save': await showRecovery(ui, { recheck: true }); return true;
+    case 'retry-pending': {
+      if (ui.savePreview?.changed && !globalThis.confirm('确定用本次修改稿替换对比中显示的酒馆正文吗？')) return true;
+      try { finishRecovery(ui, await ui.c.retryPendingSave(ui.savePreview)); }
+      catch (error) {
+        const pending = ui.c.pendingSave;
+        if (!pending || !ui.recoveryModal.open || pending !== ui.savePreview?.pending) throw error;
+        if (pending.status === 'unconfirmed') {
+          await showRecovery(ui, { error: error.message });
+          return true;
+        }
+        const retryFailed = pending.status === 'unsaved' && pending.reason === error.message;
+        await showRecovery(ui, { retryFailed });
+        if (!retryFailed && ui.c.pendingSave === pending && ui.recoveryModal.open) throw error;
       }
-      ui.render();
-      ui.say(status === 'saved' ? '服务器已确认保存。' : '服务器仍是原文；本地建议已恢复，可重新应用。');
       return true;
     }
     case 'resolve-pending-server': {
-      if (!globalThis.confirm('确定以服务器当前正文与历史为准，并解除锁定吗？未保存到服务器的本地修改将不会自动写回。')) return true;
-      const res = await ui.c.resolvePendingWithServer();
+      const reload = ui.savePreview?.reload;
+      if (!globalThis.confirm(reload ? '重新载入整段聊天将放弃本地未保存的内容，确定继续吗？' : '确定保留酒馆版本并放弃本次未保存的修改吗？')) return true;
+      const res = await ui.c.resolvePendingWithServer(ui.savePreview);
+      ui.recoveryModal.close();
       ui.onPendingResolved?.(res);
       ui.render();
-      ui.say(res?.reloaded ? '已按服务器状态重载聊天并解除锁定。请检查最新对话。' : '已同步服务器正文与历史并解除锁定。');
+      ui.say('已保留酒馆版本，可继续修订。');
       return true;
     }
     case 'finish-review': await ui.c.finishReview(ui.panelRound()); ui.say('本轮已完成，未应用的内容保留，不再提醒。'); return true;
