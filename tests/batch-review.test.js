@@ -10,7 +10,7 @@ import {
   scanBatchFloors, allBatchGroups, batchSectionSelectionState,
 } from '../batch-scan.js';
 import { renderBatchSetup, renderBatchReview } from '../batch-view.js';
-import { finalizeBatchCommit, createEmptyBatchSession, applyBatchChanges, handleBatchClick } from '../ui-batch-panel.js';
+import { finalizeBatchCommit, createEmptyBatchSession } from '../ui-batch-panel.js';
 
 function makeBatchFixture(texts, { rules, scope } = {}) {
   let disk = null;
@@ -445,116 +445,4 @@ test('verifyBatchChatSave classifies all 6 read-back states accurately', async t
   // 6. Third-party text -> diverged
   serverReply = [{ chat_metadata: { [KEY]: expectedMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '第三方修改', 'g1'), msg(2, 'u2', '乙冷静。', 'g2')];
   await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'diverged');
-});
-
-test('applyBatchChanges never blocks its own manual edits and lets user confirm overwriting old single-floor drafts', async () => {
-  const f = makeBatchFixture(['开场白。', '甲极其安静。', '乙极度冷静。']);
-  const snap = inspectBatchFloors(f.ctl);
-  const sel = createInitialBatchSelection(snap);
-  toggleBatchAll(snap, sel, true);
-  const scan = await scanBatchFloors(f.ctl, snap, sel);
-
-  // Simulate manual inline edit made inside the batch review session itself.
-  const g0 = scan.sections[0].groups[0];
-  Object.assign(g0, { manual: true, userEdited: true, draft: '甲很安静。', selected: true });
-
-  const makeUi = findPending => ({
-    c: f.ctl,
-    batchSession: { ...createEmptyBatchSession(), phase: 'review', scan },
-    batchSelectionMap: null,
-    drafts: new Map(),
-    edit: null,
-    panelRound: () => null,
-    // Matches RevisionUI: hasProtectedFloorEdits includes hasBatchManual from this batch session!
-    hasProtectedFloorEdits: () => true,
-    findPendingEditsForMessage: findPending,
-    saveDrafts() { this.savedDrafts = true; },
-    render() {},
-    say() {},
-  });
-
-  // 1. Batch session's own manual edits apply smoothly without false conflict error.
-  const ui1 = makeUi(() => ({ hasDraft: false, hasManual: false, round: null }));
-  await applyBatchChanges(ui1);
-  assert.equal(f.ctx.chat[1].mes, '甲很安静。');
-  assert.equal(f.ctx.chat[2].mes, '乙冷静。');
-
-  // 2. Real single-floor draft on a target floor prompts confirm: cancel aborts cleanly, confirm clears & applies.
-  const f2 = makeBatchFixture(['开场白。', '甲极其安静。']);
-  const snap2 = inspectBatchFloors(f2.ctl);
-  const sel2 = createInitialBatchSelection(snap2);
-  toggleBatchAll(snap2, sel2, true);
-  const scan2 = await scanBatchFloors(f2.ctl, snap2, sel2);
-  const fakeRound = { id: 'single-r1' };
-  const drafts = new Map([['single-r1:0', { roundId: 'single-r1', text: '旧草稿' }]]);
-  const ui2 = {
-    ...makeUi(() => ({ hasDraft: true, hasManual: false, round: fakeRound })),
-    c: f2.ctl,
-    batchSession: { ...createEmptyBatchSession(), phase: 'review', scan: scan2 },
-    drafts,
-    edit: { roundId: 'single-r1', groupId: 0 },
-  };
-  const origConfirm = globalThis.confirm;
-  try {
-    let confirmCalls = 0;
-    globalThis.confirm = () => { confirmCalls++; return false; };
-    await applyBatchChanges(ui2);
-    assert.equal(confirmCalls, 1);
-    assert.equal(f2.ctx.chat[1].mes, '甲极其安静。');
-    assert.equal(drafts.size, 1);
-
-    globalThis.confirm = () => { confirmCalls++; return true; };
-    await applyBatchChanges(ui2);
-    assert.equal(confirmCalls, 2);
-    assert.equal(f2.ctx.chat[1].mes, '甲安静。');
-    assert.equal(drafts.size, 0);
-    assert.equal(ui2.edit, null);
-    assert.equal(ui2.savedDrafts, true);
-  } finally {
-    globalThis.confirm = origConfirm;
-  }
-});
-
-test('collapsing an active batch section auto-finishes and saves its inline edit', async () => {
-  const f = makeBatchFixture(['开场白。', '甲极其安静。']);
-  const snap = inspectBatchFloors(f.ctl);
-  const sel = createInitialBatchSelection(snap);
-  toggleBatchAll(snap, sel, true);
-  const scan = await scanBatchFloors(f.ctl, snap, sel);
-  const section = scan.sections[0];
-  const group = section.groups[0];
-  const messages = [];
-  let rendered = 0;
-
-  const ui = {
-    c: f.ctl,
-    batchSession: {
-      ...createEmptyBatchSession(),
-      phase: 'review',
-      scan,
-      edit: { reviewId: group.reviewId, sectionId: section.id, text: '甲很安静。', matches: structuredClone(group.matches), expanded: false },
-    },
-    batchSelectionMap: null,
-    dialog: { querySelector: () => null },
-    render() { rendered++; },
-    say(msg) { messages.push(msg); },
-    row: () => '',
-  };
-
-  const origCSS = globalThis.CSS;
-  globalThis.CSS = { escape: String };
-  try {
-    const handled = await handleBatchClick(ui, { batchSectionCollapse: section.id }, null, { detail: 1 });
-    assert.equal(handled, true);
-    assert.equal(ui.batchSession.edit, null);
-    assert.equal(group.manual, true);
-    assert.equal(group.draft, '甲很安静。');
-    assert.equal(group.userEdited, true);
-    assert.equal(group.selected, true);
-    assert.equal(ui.batchSession.collapsedSections.has(section.id), true);
-    assert.equal(rendered, 1);
-    assert.deepEqual(messages, ['', '']);
-  } finally {
-    globalThis.CSS = origCSS;
-  }
 });

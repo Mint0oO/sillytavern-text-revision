@@ -409,28 +409,12 @@ export async function applyBatchChanges(ui, undo = false) {
     ? (session.undoBatch?.items ?? []).map(it => ui.c.context().chat.find(m => m?.extra?.text_revision?.id === it.messageUid)).filter(Boolean)
     : session.scan.sections.filter(s => s.groups.some(g => g.selected && ready(g))).map(s => s.message);
 
-  // Guard ONLY against single-floor drafts or unapplied manual edits (never this batch session's own edits).
-  const singleConflicts = [];
+  // Guard against active single-floor drafts or unapplied manual edits on target floors.
   for (const msg of targetMessages) {
-    const st = ui.findPendingEditsForMessage?.(msg);
-    if (st?.hasDraft || st?.hasManual) {
+    if (ui.hasProtectedFloorEdits?.(msg)) {
       const idx = ui.c.context().chat.indexOf(msg);
-      singleConflicts.push({ msg, st, label: idx >= 0 ? `${idx}#` : '目标楼层' });
+      throw new Error(`${idx >= 0 ? `${idx}#` : '目标楼层'} 存在未完成的单层草稿或未应用手改，请先处理后再批量${undo ? '撤销' : '应用'}。`);
     }
-  }
-  if (singleConflicts.length) {
-    const labels = singleConflicts.slice(0, 5).map(c => c.label).join('、') + (singleConflicts.length > 5 ? ` 等 ${singleConflicts.length} 层` : '');
-    if (!globalThis.confirm(`${labels} 存在未应用的单层草稿或手改，继续批量${undo ? '撤销' : '应用'}将覆盖这些旧草稿，确定继续吗？`)) return;
-    let draftRemoved = false;
-    for (const { st } of singleConflicts) {
-      if (st.round && ui.edit?.roundId === st.round.id) ui.edit = null;
-      if (st.round && ui.drafts?.size) {
-        for (const [k, d] of [...ui.drafts.entries()]) {
-          if (d.roundId === st.round.id) { ui.drafts.delete(k); draftRemoved = true; }
-        }
-      }
-    }
-    if (draftRemoved) ui.saveDrafts?.();
   }
 
   if (undo && session.undoBatch) {
@@ -462,7 +446,6 @@ function finishBatchEdit(ui, text = ui.batchSession.edit.text) {
   group.userEdited = true;
   group.selected = ready(group);
   session.edit = null;
-  ui.say('');
   refreshBatchRows(ui, [group.reviewId]);
 }
 
@@ -526,11 +509,10 @@ export async function handleBatchClick(ui, data, b, e) {
   if (data.batchSectionCollapse !== undefined) {
     const id = data.batchSectionCollapse;
     if (session.edit?.sectionId === id && !session.collapsedSections.has(id)) {
-      finishBatchEdit(ui);
+      throw new Error('该楼层还有未完成的编辑，请先完成或取消编辑。');
     }
     if (session.collapsedSections.has(id)) session.collapsedSections.delete(id);
     else session.collapsedSections.add(id);
-    ui.say('');
     ui.render();
     ui.dialog.querySelector(`[data-batch-section-collapse="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
     return true;
@@ -568,7 +550,6 @@ export async function handleBatchClick(ui, data, b, e) {
     if (!batchEditable(ui.c, session.scan)) throw new Error('规则或检测范围已变化，请重新检测。');
     const previousId = session.edit?.reviewId;
     session.edit = { reviewId: id, sectionId: found.section.id, text: proposal(found.group), matches: clone(found.group.matches), expanded: false };
-    ui.say('');
     refreshBatchRows(ui, [previousId, id]);
     ui.dialog.querySelector('#tr-edit')?.focus();
     return true;
@@ -592,7 +573,6 @@ export async function handleBatchClick(ui, data, b, e) {
   if (data.action === 'cancel-edit' && session.edit) {
     const id = session.edit.reviewId;
     session.edit = null;
-    ui.say('');
     refreshBatchRows(ui, [id]);
     return true;
   }

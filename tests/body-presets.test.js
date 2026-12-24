@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rulesKey, RevisionController, KEY } from '../controller.js';
 import {
-  ensureBodyPresets, listBodyPresets, switchBodyPreset, createBodyPreset, installBodyPreset, findBodyPreset,
+  ensureBodyPresets, listBodyPresets, switchBodyPreset, createBodyPreset,
   duplicateBodyPreset, renameBodyPreset, deleteBodyPreset, prunePresetCharacterOverrides,
 } from '../body-presets.js';
 import {
@@ -10,32 +10,9 @@ import {
   scanCharacterTargets, commitCharacterScan, inspectCharacterContext, createInitialCharacterSelection,
 } from '../character-scan.js';
 import { createRuleSet, stringifyRuleSet, parseRuleSet, applyRuleSet } from '../rule-transfer.js';
-import { renderRulesView, renderBodyPresetMenu, renderPresetActions } from '../rules-view.js';
+import { renderRulesView, renderBodyPresetMenu } from '../rules-view.js';
 import { summarizeBody, inspectBatchFloors, createInitialBatchSelection, reconcileBatchSelection, rememberSelectionRefs, toggleBatchFloor } from '../batch-scan.js';
 import { normalizeScope } from '../engine.js';
-import { openRuleImport } from '../ui-rules-panel.js';
-
-test('preset import replaces only the previewed name and can create a copy', () => {
-  const s = { rules: [], ruleGroups: [] };
-  ensureBodyPresets(s);
-  renameBodyPreset(s, 'default', 'Preset A');
-  const source = { ...s, rules: [{ kind: 'regex', find: '示例', remove: true, action: 'delete' }] };
-  const parsed = parseRuleSet(stringifyRuleSet(source));
-  assert.equal(parsed.presetName, 'Preset A');
-  const result = applyRuleSet([], parsed, 'replace');
-  const other = createBodyPreset(s, '其他');
-  assert.equal(findBodyPreset(s, ' preset a ').id, 'default');
-  assert.throws(() => installBodyPreset(s, parsed.presetName, result), /重新核对/);
-  installBodyPreset(s, parsed.presetName, result, 'default');
-  assert.equal(s.activeBodyPresetId, other);
-  assert.equal(s.rules.length, 0);
-  assert.equal(s.inactiveBodyPresets[0].rules[0].find, '示例');
-  const newId = installBodyPreset(s, '副本', applyRuleSet([], parsed, 'replace'));
-  assert.equal(s.activeBodyPresetId, newId);
-  assert.equal(s.rules.length, 1);
-  assert.equal(listBodyPresets(s).length, 3);
-  assert.throws(() => installBodyPreset(s, '副本', result, 'default'), /重新核对/);
-});
 
 test('body presets keep active preset solely at top level, isolate overrides, preserve legacy rules, and keep rulesKey stable on duplicate', () => {
   const settings = {
@@ -102,11 +79,8 @@ test('body presets keep active preset solely at top level, isolate overrides, pr
   assert.match(barHtml, /data-action="toggle-preset-menu"[^>]*>默认预设</);
   const menuHtml = renderBodyPresetMenu(listBodyPresets(settings));
   assert.match(menuHtml, /data-action="switch-body-preset"/);
-  assert.doesNotMatch(menuHtml, /duplicate-body-preset|delete-body-preset/);
-  const actions = renderPresetActions({ canDelete: true });
-  assert.match(actions, /data-action="duplicate-body-preset"/);
-  assert.match(actions, /data-action="delete-body-preset"/);
-  assert.match(actions, /import-preset/);
+  assert.match(menuHtml, /data-action="duplicate-body-preset"/);
+  assert.match(menuHtml, /data-action="delete-body-preset"/);
 });
 
 test('rule-transfer v3 supports optional ungroupedEnabled without breaking default export format', () => {
@@ -277,41 +251,4 @@ test('missing mesid returns -1 instead of 0 and user messages stay invisible to 
   ctl.settings().includeUserMessages = { single: true, batch: true, cleanup: true };
   assert.equal(ctl.latestReply(), 0, 'latestReply must remain strictly AI-only for auto-detection');
   assert.equal(ctl.latestEligibleMessage('single'), 1, 'manual single-floor mode sees user message');
-});
-
-test('invalid imports preserve the destination and offer to select a file again', async () => {
-  for (const intent of ['preset', 'append']) {
-    const title = {}, body = {};
-    const ui = {
-      c: { settings: () => ({ activeBodyPresetId: 'default' }) },
-      dialog: { open: true }, capabilities: { bodyPresets: true }, importIntent: intent,
-      importModal: { open: true, querySelector: key => key === 'h3' ? title : body },
-    };
-    await openRuleImport(ui, { name: '<bad>.json', text: async () => '{' });
-    assert.equal(title.textContent, intent === 'preset' ? '预设未导入' : '规则未导入');
-    assert.ok(body.innerHTML.includes(intent === 'preset' ? 'data-action="import-preset"' : 'data-action="import-rules"'));
-    assert.match(body.innerHTML, /&lt;bad&gt;/);
-    assert.doesNotMatch(body.innerHTML, /import-replace/);
-    assert.equal(ui.ruleImport, null);
-  }
-});
-
-test('appending rules succeeds with legacy rules present and installBodyPreset normalizes execution and name casing', () => {
-  const legacyRule = { id: 'leg-1', kind: 'pattern', find: '像{A}一样', values: [], remove: true, enabled: true };
-  const imported = parseRuleSet(stringifyRuleSet({
-    ruleExecution: 'review',
-    ruleGroups: [{ id: 'g1', name: '新增组', enabled: true, execution: 'inherit' }],
-    rules: [{ id: 'r1', kind: 'regex', editorVersion: 1, find: '极其', values: [], remove: true, action: 'delete', enabled: true, execution: 'inherit', priorityLevel: 2, groupId: 'g1' }],
-  }));
-  const appended = applyRuleSet([legacyRule], imported, 'append', []);
-  assert.equal(appended.added, 1);
-  assert.equal(appended.rules.length, 2);
-  assert.equal(appended.rules[0].id, 'leg-1');
-
-  const s = { rules: [], ruleGroups: [] };
-  ensureBodyPresets(s);
-  renameBodyPreset(s, s.activeBodyPresetId, 'Preset A');
-  installBodyPreset(s, 'preset a', { rules: [], groups: [], ruleExecution: null, ungroupedEnabled: true }, s.activeBodyPresetId);
-  assert.equal(s.ruleExecution, 'review');
-  assert.equal(s.activeBodyPresetName, 'preset a');
 });

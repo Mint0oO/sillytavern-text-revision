@@ -2,7 +2,7 @@
 import { processed, hasUnappliedManualEdits } from './engine.js';
 import { isDetectionCancelled, chatKey, hasActiveChat, messageVersionKey, swipeId, KEY, isReply, messageRole } from './controller.js';
 import { isLegacyRule } from './rule-editor.js';
-import { ruleCountText, characterRuleCountText, renderRulesMoreMenu, renderBodyPresetMenu, renderPresetActions } from './rules-view.js';
+import { ruleCountText, characterRuleCountText, renderRulesMoreMenu, renderBodyPresetMenu } from './rules-view.js';
 import { listBodyPresets } from './body-presets.js';
 import { button, icon, dismissActions, createSubmodal, renderChangeLog } from './ui-primitives.js';
 import { createLauncher, syncLauncherTheme, syncLauncherBadge } from './ui-launcher.js';
@@ -145,13 +145,7 @@ export class RevisionUI {
     });
     this.importModal = createSubmodal(this.dialog, {
       id: 'tr-import-modal', title: '导入规则集', closeLabel: '关闭导入规则集', closeAction: 'cancel-import', onEvent,
-      onClose: () => { this.ruleImport = null; this.ruleImportMeta = null; },
-    });
-    this.importModal.addEventListener('keydown', e => {
-      if (e.key !== 'Enter' || e.isComposing || e.target?.id !== 'tr-import-name') return;
-      e.preventDefault();
-      const submit = this.importModal.querySelector('[data-action="import-replace"]');
-      if (submit && !submit.disabled) this.run(() => importRules(this, 'replace'));
+      onClose: () => { this.ruleImport = null; },
     });
     this.scopeModal = createSubmodal(this.dialog, {
       id: 'tr-scope-modal', title: '检测范围', closeLabel: '关闭检测范围设置', closeAction: 'cancel-scope', onEvent,
@@ -259,9 +253,9 @@ export class RevisionUI {
   async run(action) { try { await action(); } catch (error) { if (!isDetectionCancelled(error)) this.say(error.message, true); } }
   say(text, error = false) {
     const el = this.dialog.querySelector('.tr-status');
-    const modals = [this.ruleModal, this.groupModal, this.presetModal, this.scopeModal, this.importModal, this.sourceModal];
-    el.textContent = error && modals.some(modal => modal?.open) ? '' : text;
+    el.textContent = text;
     el.classList.toggle('tr-error', error);
+    const modals = [this.ruleModal, this.groupModal, this.presetModal, this.scopeModal, this.importModal, this.sourceModal];
     for (const modal of modals) {
       if (!modal) continue;
       const existing = modal.querySelector?.('.tr-modal-error');
@@ -276,7 +270,6 @@ export class RevisionUI {
             body.prepend?.(box);
           }
           box.textContent = text;
-          body.scrollTop = 0;
         }
       } else {
         existing?.remove?.();
@@ -470,7 +463,7 @@ export class RevisionUI {
     this.openMenu = null;
     const layer = this.dialog?.querySelector?.('.tr-popover-layer');
     if (layer) layer.innerHTML = '';
-    this.dialog?.querySelectorAll?.('.tr-floor-trigger, .tr-mode-trigger, .tr-rules-more-trigger, .tr-preset-trigger, .tr-preset-manage').forEach(btn => {
+    this.dialog?.querySelectorAll?.('.tr-floor-trigger, .tr-mode-trigger, .tr-rules-more-trigger, .tr-preset-trigger').forEach(btn => {
       btn.setAttribute('aria-expanded', 'false');
     });
     if (returnFocus && prev?.selector) {
@@ -480,11 +473,7 @@ export class RevisionUI {
 
   syncFloorWheelState(wheel, activeIdx) {
     if (!wheel) return;
-    const rows = wheel.querySelectorAll('.tr-wheel-item');
-    const style = wheel.parentElement?.style;
-    style?.setProperty('--tr-gap-top', Math.max(0, 30 - activeIdx * 30) + 'px');
-    style?.setProperty('--tr-gap-bottom', Math.max(0, 60 - (rows.length - 1 - activeIdx) * 30) + 'px');
-    rows.forEach(item => {
+    wheel.querySelectorAll('.tr-wheel-item').forEach(item => {
       const idx = Number(item.dataset.wheelIndex);
       const dist = Math.abs(idx - activeIdx);
       item.dataset.wheelDist = String(Math.min(3, dist));
@@ -613,49 +602,55 @@ export class RevisionUI {
     let selector = '';
     if (kind === 'mode') {
       selector = '.tr-mode-trigger';
-      const modes = [['single', '当前楼层'], ['batch', '批量审查'], ['cleanup', '清理标签']];
-      const items = modes.filter(([mode]) => mode !== this.reviewMode &&
-        (mode === 'single' || (mode === 'batch' ? this.capabilities.batchReview : this.capabilities.cleanup)))
-        .map(([mode, name]) => button(name, `role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="${mode}"`));
-      if (this.capabilities.cleanup && this.c.undoCleanup?.chatKey === chatKey(this.c.context())) {
-        items.push('<div class="tr-menu-divider" role="separator"></div>', button('撤销上次清理', 'role="menuitem" class="tr-popover-item" data-action="cleanup-undo"'));
+      const cur = this.reviewMode;
+      const items = [];
+      items.push(`<button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="single" aria-pressed="${cur === 'single'}"><span class="tr-menu-check" aria-hidden="true">${cur === 'single' ? '✓' : ''}</span><span>当前楼层</span></button>`);
+      if (this.capabilities?.batchReview) {
+        items.push(`<button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="batch" aria-pressed="${cur === 'batch'}"><span class="tr-menu-check" aria-hidden="true">${cur === 'batch' ? '✓' : ''}</span><span>批量审查</span></button>`);
+      }
+      if (this.capabilities?.cleanup) {
+        items.push(`<button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="cleanup" aria-pressed="${cur === 'cleanup'}"><span class="tr-menu-check" aria-hidden="true">${cur === 'cleanup' ? '✓' : ''}</span><span>清理标签</span></button>`);
+        const ctx = this.c.context?.();
+        if (this.c.undoCleanup && ctx && this.c.undoCleanup.chatKey === chatKey(ctx)) {
+          items.push('<div class="tr-menu-divider" role="separator"></div>');
+          items.push('<button type="button" role="menuitem" class="tr-popover-item" data-action="cleanup-undo"><span class="tr-menu-check" aria-hidden="true"></span><span>撤销上次清理</span></button>');
+        }
       }
       html = `<div class="tr-inline-menu tr-mode-menu" role="menu" aria-label="切换审阅模式">${items.join('')}</div>`;
     } else if (kind === 'rules-more') {
       selector = '.tr-rules-more-trigger';
       const store = ruleStore(this);
-      html = renderRulesMoreMenu({ presetMode: store.scope === 'body' && this.capabilities.bodyPresets, hasRules: store.rules.length > 0, hasUnsupported: store.rules.some(isLegacyRule) });
-    } else if (kind === 'preset-actions') {
-      selector = '.tr-preset-manage';
-      html = renderPresetActions({ canDelete: listBodyPresets(this.c.settings()).length > 1, hasUnsupported: ruleStore(this).rules.some(isLegacyRule) });
+      html = renderRulesMoreMenu({ hasRules: store.rules.length > 0, hasUnsupported: store.rules.some(isLegacyRule) });
     } else if (kind === 'body-preset') {
       selector = '.tr-preset-trigger';
       html = renderBodyPresetMenu(listBodyPresets(this.c.settings()));
     }
     if (!html) return;
 
-    const bordered = kind === 'preset-actions' || kind === 'rules-more';
-    layer.innerHTML = `${shield}<div class="tr-menu-float${kind === 'mode' ? ' tr-menu-float-mode' : ''}${bordered ? ' tr-menu-float-bordered' : ''}">${html}</div>`;
-    const float = layer.querySelector('.tr-menu-float');
+    layer.innerHTML = `${shield}${html}`;
     const menu = layer.querySelector('.tr-inline-menu');
-    const bounds = shell.getBoundingClientRect();
-    const anchor = trigger.getBoundingClientRect();
-    const below = Math.floor(bounds.bottom - anchor.bottom - 12);
-    const above = Math.floor(anchor.top - bounds.top - 12);
-    const height = menu.offsetHeight || menu.getBoundingClientRect().height;
-    const up = height > below && above > below;
-    const available = Math.max(44, (up ? above : below) - (bordered ? 14 : 0));
-    const width = float.offsetWidth || menu.offsetWidth;
-    let left = (anchor.left + anchor.right - width) / 2 - bounds.left;
-    if (kind === 'body-preset') left = anchor.left - bounds.left - 4;
-    if (kind === 'rules-more') left = anchor.right - bounds.left - width;
-    left = Math.max(6, Math.min(left, bounds.width - width - 6));
-    const offset = bordered ? 4 : kind === 'body-preset' ? 2 : -3;
-    float.style.left = Math.round(left) + 'px';
-    float.style[up ? 'bottom' : 'top'] = Math.round(up ? bounds.bottom - anchor.top : anchor.bottom - bounds.top) + offset + 'px';
-    float.style.setProperty('--tr-origin', (anchor.left + anchor.right) / 2 - bounds.left - left + 'px');
-    float.dataset.side = up ? 'up' : 'down';
-    menu.style.maxHeight = available + 'px';
+    const shellRect = shell.getBoundingClientRect();
+    const trigRect = trigger.getBoundingClientRect();
+    const shellH = shellRect.height || 500;
+    const spaceBelow = Math.floor(shellRect.bottom - trigRect.bottom - 8);
+    const spaceAbove = Math.floor(trigRect.top - shellRect.top - 8);
+    const measuredH = Math.ceil(menu.offsetHeight || menu.getBoundingClientRect?.().height || 120);
+    const openUp = spaceBelow < measuredH && spaceAbove > spaceBelow;
+    const maxH = Math.max(48, Math.min(280, openUp ? spaceAbove : spaceBelow));
+    const top = openUp
+      ? Math.max(4, Math.floor(trigRect.top - shellRect.top - Math.min(measuredH, maxH) - 4))
+      : Math.max(4, Math.min(Math.floor(trigRect.bottom - shellRect.top + 4), Math.max(4, Math.floor(shellH - 52))));
+    menu.style.top = `${top}px`;
+    if (kind === 'body-preset') {
+      const left = Math.max(8, Math.floor(trigRect.left - shellRect.left));
+      menu.style.left = `${left}px`;
+      menu.style.right = 'auto';
+    } else {
+      const right = Math.max(8, Math.floor(shellRect.right - trigRect.right));
+      menu.style.right = `${right}px`;
+      menu.style.left = 'auto';
+    }
+    menu.style.maxHeight = `${maxH}px`;
     trigger.setAttribute('aria-expanded', 'true');
     this.openMenu = { kind, selector };
   }
@@ -952,13 +947,13 @@ export class RevisionUI {
       return;
     }
     const b = e.target.closest('button');
-    if (this.openMenu && !e.target.closest?.('.tr-inline-menu, .tr-floor-wheel-wrap') && !['toggle-floor-menu', 'toggle-mode-menu', 'toggle-rules-more', 'toggle-preset-menu', 'toggle-preset-actions'].includes(b?.dataset?.action)) {
+    if (this.openMenu && !e.target.closest?.('.tr-inline-menu, .tr-floor-wheel-wrap') && !['toggle-floor-menu', 'toggle-mode-menu', 'toggle-rules-more', 'toggle-preset-menu'].includes(b?.dataset?.action)) {
       this.closePopoverMenu(false);
     }
     if (!b || b.disabled || b.type === 'submit') return;
     const data = b.dataset;
 
-    if (['rules-more', 'body-preset', 'preset-actions'].includes(this.openMenu?.kind) && e.target.closest?.('.tr-inline-menu')) {
+    if ((this.openMenu?.kind === 'rules-more' && e.target.closest?.('.tr-rules-more-menu')) || (this.openMenu?.kind === 'body-preset' && e.target.closest?.('.tr-preset-menu'))) {
       this.closePopoverMenu(false);
     }
 
@@ -985,10 +980,6 @@ export class RevisionUI {
     }
     if (data.action === 'toggle-rules-more') {
       this.openPopoverMenu('rules-more', b);
-      return;
-    }
-    if (data.action === 'toggle-preset-actions' && this.capabilities?.bodyPresets) {
-      this.openPopoverMenu('preset-actions', b);
       return;
     }
     if (data.action === 'toggle-preset-menu' && this.capabilities?.bodyPresets) {

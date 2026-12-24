@@ -25,7 +25,7 @@ function renderReviewBar(ui, { count = 0, fieldCount = 0, floor = -1, floorInter
   const metaHtml = ui.capabilities?.floorSwitcher
     ? `<div class="tr-review-meta"><span title="字段按可独立修订的句段计数">${count}处问题/${fieldCount}字段</span>${floorHtml}</div>`
     : `<span title="字段按可独立修订的句段计数">${count}处问题/${fieldCount}字段${showFloor ? `　${floor}#` : ''}</span>`;
-  const actionsHtml = ui.capabilities?.batchReview || ui.capabilities?.cleanup
+  const actionsHtml = ui.capabilities?.batchReview
     ? `<div class="tr-review-actions">${renderModeButton(ui, { disabled: modeDisabled })}${button(scanLabel, `class="tr-bar-btn" data-action="${scanAction}"${scanDisabled ? ' disabled' : ''}`)}</div>`
     : button(scanLabel, `data-action="${scanAction}"${scanDisabled ? ' disabled' : ''}`);
   return `<div class="tr-review-bar">${metaHtml}${actionsHtml}</div>`;
@@ -108,7 +108,7 @@ export function renderReviewPanel(ui) {
     ? `<details class="tr-stale-drafts"><summary>${stale.length} 份旧草稿需人工核对</summary>${stale.map(d => `<div class="tr-stale-draft-item"><label>旧草稿<textarea readonly rows="3">${esc(d.text)}</textarea></label>${button('放弃此旧草稿', `data-action="discard-stale-draft" data-draft-key="${esc(d.key)}"`)}</div>`).join('')}</details>`
     : '';
   const uneditableEdits = !editable && hasUnappliedManualEdits(r.groups)
-    ? `<div class="tr-save-pending"><span>当前记录已过期，还有未应用的手动修改。可以先复制保留，或直接放弃。</span>${button('放弃未应用手改', `data-action="discard-round-edits" data-round-id="${esc(r.id)}"`)}<details><summary>复制未应用手改</summary>${r.groups.filter(g => ((g.manual && g.draft != null) || g.userEdited) && ready(g)).map(g => `<textarea readonly rows="2">${esc(proposal(g))}</textarea>`).join('')}</details></div>`
+    ? `<div class="tr-save-pending"><span>当前记录已不可编辑，但仍有未应用的手改内容占用保护容量。</span>${button('放弃未应用手改', `data-action="discard-round-edits" data-round-id="${esc(r.id)}"`)}<details><summary>复制未应用手改</summary>${r.groups.filter(g => ((g.manual && g.draft != null) || g.userEdited) && ready(g)).map(g => `<textarea readonly rows="2">${esc(proposal(g))}</textarea>`).join('')}</details></div>`
     : '';
   const recordFailure = ui.c.recordSaveError ? `<div class="tr-save-pending">检测记录尚未可靠保存。${button('重试保存记录', 'data-action="retry-record-save"')}</div>` : '';
   const barHtml = renderReviewBar(ui, {
@@ -212,7 +212,6 @@ export async function finishReviewEdit(ui, text = ui.edit.text) {
   ui.drafts.delete(ui.edit.key);
   ui.saveDrafts();
   ui.edit = null;
-  ui.say('');
   ui.refreshReviewRows(r, [g.id]);
   ui.badge();
   await ui.c.persistDraft();
@@ -247,7 +246,6 @@ export async function handleReviewClick(ui, data, b, e) {
     const protectedFloors = new Set([...ui.drafts.values()].map(d => `${d.chatKey}:${d.messageUid}`));
     if (!ui.drafts.has(key) && !protectedFloors.has(`${r.chatKey}:${r.messageUid}`) && protectedFloors.size >= 10) throw new Error('已保护 10 个楼层的未完成草稿，请先完成或取消其中一个。');
     ui.edit = ui.draftFor(r, id) ?? { roundId: r.id, groupId: id, key, text: proposal(g), matches: clone(g.matches), expanded: false };
-    ui.say('');
     ui.storeEdit(); ui.refreshReviewRows(r, [previousId, id]); ui.dialog.querySelector('#tr-edit').focus();
     return true;
   }
@@ -315,7 +313,6 @@ export async function handleReviewClick(ui, data, b, e) {
     case 'cancel-edit': {
       const id = ui.edit.groupId;
       ui.drafts.delete(ui.edit.key); ui.saveDrafts(); ui.edit = null;
-      ui.say('');
       ui.refreshReviewRows(ui.panelRound(), [id]); return true;
     }
     case 'delete-sentence': await ui.finishEdit(''); return true;

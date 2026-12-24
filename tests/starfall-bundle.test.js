@@ -898,7 +898,7 @@ test('starfall button-click saving works without native form submit, shows inlin
   assert.ok(JSON.parse(storageMap.get('tr_sf_settings_v1')).ruleGroups.some(g => g.name === '星落测试组'));
 
   // 4) Create a preset via preset menu + save-preset button click (no form submit event).
-  inst.ui.dialog.querySelector('[data-action="toggle-preset-actions"]').click();
+  inst.ui.dialog.querySelector('[data-action="toggle-preset-menu"]').click();
   await new Promise(resolve => setTimeout(resolve, 10));
   inst.ui.dialog.querySelector('[data-action="create-body-preset"]').click();
   await new Promise(resolve => setTimeout(resolve, 10));
@@ -1516,64 +1516,5 @@ test('starfall verifyStarfallBatchSave rolls back to old on all-before timeout a
     const scan2 = await scanBatchFloors(c, snap2, sel2);
     await assert.rejects(() => c.commitBatch(scan2), /星落正文与本地保存状态不一致/);
     assert.equal(c.pendingSave?.status, 'diverged');
-  });
-});
-
-test('starfall post-reload old rollback persists metadata and conflict reconcile preserves drafts', async () => {
-  const { createStarfallHost } = await import('../starfall-adapter.js');
-  const { RevisionController, KEY } = await import('../controller.js');
-
-  // Part 1: Post-reload confirmPendingSave hitting 'old' persists rolled-back chatMetadata to localStorage.
-  const storageMap = new Map();
-  const sessionMap = new Map();
-  const backing = [
-    { db_id: 700, message_id: 0, role: 'assistant', message: '开场白。', swipe_id: 0, swipes: ['开场白。'] },
-    { db_id: 701, message_id: 1, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
-    { db_id: 702, message_id: 2, role: 'assistant', message: '她极其紧张。', swipe_id: 0, swipes: ['她极其紧张。'] },
-  ];
-  let failRead = false;
-
-  await withPatchedGlobals({
-    localStorage: makeMemStorage(storageMap),
-    sessionStorage: makeMemStorage(sessionMap),
-    SillyTavern: {
-      chatId: '88',
-      getCurrentChatId: () => '88',
-      getContext: () => ({ name1: 'U', name2: 'C', chatId: '88', characters: [{ name: 'C', avatar: '' }] }),
-    },
-    getLastMessageId: async () => backing.length - 1,
-    getChatMessagesAsync: async () => {
-      if (failRead) throw new Error('网络读取失败');
-      return structuredClone(backing);
-    },
-    setChatMessages: async () => true,
-  }, async () => {
-    const host1 = createStarfallHost({ verifyTimeoutMs: 40, verifyPollMs: 10 });
-    const c1 = new RevisionController(() => host1.context, host1.verifyStarfallSave, { verifyBatchSave: host1.verifyStarfallBatchSave });
-    await host1.syncChat();
-    const r = await c1.detect(1);
-    failRead = true;
-    await assert.rejects(() => c1.commit(r), /网络读取失败/);
-    assert.equal(c1.pendingSave?.status, 'unconfirmed');
-    assert.ok(JSON.parse(storageMap.get('tr_sf_meta_v1:88'))[KEY].rounds.some(x => x.id === r.id && x.reviewed));
-
-    // Simulate reload: fresh host has empty lastMetaBackup.
-    failRead = false;
-    const host2 = createStarfallHost({ verifyTimeoutMs: 40, verifyPollMs: 10 });
-    const c2 = new RevisionController(() => host2.context, host2.verifyStarfallSave, { verifyBatchSave: host2.verifyStarfallBatchSave });
-    await host2.syncChat();
-    const res = await c2.confirmPendingSave();
-    assert.equal(res.status, 'old');
-    assert.equal(c2.pendingSave, null);
-    const savedAfterRollback = JSON.parse(storageMap.get('tr_sf_meta_v1:88'))[KEY].rounds.find(x => x.id === r.id);
-    assert.equal(savedAfterRollback?.reviewed, undefined);
-
-    // Part 2: reconcileMetadataAfterConflict preserves unrelated floor's persistDraft manual edit.
-    const rDraft = await c2.detect(2);
-    Object.assign(rDraft.groups[0], { manual: true, userEdited: true, draft: '她平静下来。', selected: true });
-    await c2.persistDraft();
-    host2.reconcileMetadataAfterConflict('88');
-    const keptDraft = JSON.parse(storageMap.get('tr_sf_meta_v1:88'))[KEY].rounds.find(x => x.id === rDraft.id);
-    assert.equal(keptDraft?.groups?.[0]?.draft, '她平静下来。');
   });
 });

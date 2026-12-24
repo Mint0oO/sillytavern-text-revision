@@ -1,8 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_RULES, DEFAULT_RULE_GROUPS, applySelected, inlineHTML, parseRuleValues, formatRuleValues, proposal, validateRule } from '../engine.js';
-import { normalizeRuleGroups } from '../rule-groups.js';
-import { scanPrepared } from '../scanner.js';
+import { DEFAULT_RULES, applySelected, inlineHTML, parseRuleValues, formatRuleValues, proposal, validateRule } from '../engine.js';
 import { scanFixture } from './scan-fixture.js';
 
 const rule = (id, find, values = []) => validateRule({ id, kind: 'regex', editorVersion: 1, find, values, remove: !values.length, action: values.length ? 'replace' : 'delete' });
@@ -50,49 +48,4 @@ test('legacy rule shapes are rejected while capture replacement and priority rem
 test('CSV candidate quoting stays lossless', () => {
   const values = ['甲,乙', '普通', 'A"B'];
   assert.deepEqual(parseRuleValues(formatRuleValues(values)), values);
-});
-
-test('built-in default rule groups and 22 rules are valid, unique, and match key AI clichés', async () => {
-  const groups = normalizeRuleGroups(DEFAULT_RULE_GROUPS);
-  assert.deepEqual(groups.map(g => g.name), ['常见可开自动', '字词', '表达式']);
-  assert.ok(groups.every(g => g.enabled === true && g.execution === 'inherit'));
-  const groupIds = new Set(groups.map(g => g.id));
-
-  assert.equal(DEFAULT_RULES.length, 22);
-  const ids = new Set();
-  const signatures = new Set();
-  for (const raw of DEFAULT_RULES) {
-    const validated = validateRule(raw);
-    assert.equal(validated.execution, 'inherit');
-    assert.ok(groupIds.has(validated.groupId), `rule ${validated.id} must belong to a default group`);
-    assert.equal(ids.has(validated.id), false, `duplicate rule id: ${validated.id}`);
-    ids.add(validated.id);
-    const { id, enabled, name, ...content } = validated;
-    const sig = JSON.stringify(content);
-    assert.equal(signatures.has(sig), false, `duplicate rule content: ${validated.id}`);
-    signatures.add(sig);
-  }
-
-  const samples = [
-    ['他伸出骨节分明的手。', '他伸出手。'],
-    ['太累了，累得动不了。', '累得动不了。'],
-    ['他猛地抬头。', '他抬头。'],
-    ['他说话，语气平淡。', '他说话。'],
-    ['他说话，不带一丝情绪。', '他说话。'],
-    ['他说话，语气不带什么起伏。', '他说话。'],
-    ['他说话，声音里满是疲惫。', '他说话。'],
-    ['不是讨厌，而是害怕。', '害怕。'],
-    ['她站在那里，像木偶一样。', '她站在那里。'],
-    ['这是一种无声的警告。', ''],
-    ['他指节泛白。', ''],
-    ['他累极了。', '他很累。'],
-    ['他唇角勾起一抹弧度。', '他唇角微扬。'],
-    ['他停顿了一下，像是在陈述一个事实。', '他停顿了一下。'],
-  ];
-  for (const [input, expected] of samples) {
-    const round = await scanPrepared(input, DEFAULT_RULES, { random: () => 0 });
-    assert.ok(round.count > 0, `expected default rules to match: ${input}`);
-    applySelected(round);
-    assert.equal(round.expected, expected, `unexpected proposal for: ${input}`);
-  }
 });

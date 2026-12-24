@@ -1,8 +1,6 @@
-import { hasUnappliedManualEdits } from './engine.js';
 import { RevisionController, SaveConflictError, KEY, messageRole, clone, chatKey } from './controller.js';
-import { textKey, upsertRound } from './history-store.js';
+import { textKey } from './history-store.js';
 import { RevisionUI } from './ui.js';
-import { ruleStore } from './ui-rules-panel.js';
 import { attachAutoDetection } from './auto-detection.js';
 import { collectRegex } from './regex-worker.js';
 import { stringifyRuleSet } from './rule-transfer.js';
@@ -379,14 +377,6 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
         storage.writeJson(`${UIDS_PREFIX}${context.chatId}`, uidMap);
       }
     },
-    persistMetadata() {
-      const hasMeta = Boolean(context.chatMetadata && Object.keys(context.chatMetadata).length);
-      writeMetaSnapshot(context.chatId, hasMeta, context.chatMetadata || {});
-      confirmedMeta = readMetaSnapshot(context.chatId);
-      if (lastMetaBackup.chatId === context.chatId) {
-        lastMetaBackup = { chatId: null, hadKey: false, value: null };
-      }
-    },
     async saveChat() {
       for (const message of context.chat) {
         const uid = message?.extra?.[KEY]?.id;
@@ -402,10 +392,7 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
         value: rawPrev ? readJson(metaKey, {}) : null,
       };
       storage.writeJson(metaKey, context.chatMetadata || {}, true);
-      if (!dirtyMessages.size) {
-        if (!hasPendingConflict(context.chatId)) confirmedMeta = readMetaSnapshot(context.chatId);
-        return true;
-      }
+      if (!dirtyMessages.size) return true;
       const updates = [...dirtyMessages.values()]
         .filter(m => m && m.mes !== m.__sfSyncedMes)
         .map(m => ({
@@ -414,10 +401,7 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
           message: m.mes,
         }));
       try {
-        if (!updates.length) {
-          if (!hasPendingConflict(context.chatId)) confirmedMeta = readMetaSnapshot(context.chatId);
-          return true;
-        }
+        if (!updates.length) return true;
         if (typeof globalThis.setChatMessages === 'function') {
           await globalThis.setChatMessages(updates, { refresh: 'affected' });
         } else if (typeof globalThis.setChatMessage === 'function') {
@@ -505,46 +489,14 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
     if (lastMetaBackup.chatId === chatId) {
       lastMetaBackup = { chatId: null, hadKey: false, value: null };
     }
-    const currentSnapshot = readMetaSnapshot(chatId);
-    const preservedDrafts = (currentSnapshot.value?.[KEY]?.rounds ?? []).filter(round => {
-      if (!hasUnappliedManualEdits(round?.groups) || typeof round?.expectedKey !== 'string') return false;
-      const msg = findRoundTargetMessage(context.chat, round);
-      return Boolean(msg && textKey(msg.mes) === round.expectedKey);
-    });
-    const mergePreserved = (baseMeta, hadKey) => {
-      const next = hadKey ? clone(baseMeta || {}) : {};
-      if (preservedDrafts.length) {
-        const plugin = next[KEY] ??= { formatVersion: 1, rounds: [] };
-        let rounds = Array.isArray(plugin.rounds) ? [...plugin.rounds] : [];
-        for (const draftRound of preservedDrafts) {
-          const existing = rounds.find(item => item?.id === draftRound.id);
-          if (existing && hasUnappliedManualEdits(existing.groups)) continue;
-          rounds = upsertRound(rounds, clone(draftRound));
-          plugin.total = Math.max(plugin.total ?? 0, draftRound.number ?? 0);
-        }
-        plugin.rounds = rounds;
-      }
-      return next;
-    };
     if (confirmedMeta.chatId === chatId) {
-      const restored = mergePreserved(confirmedMeta.value, confirmedMeta.hadKey);
-      if (restored?.[KEY] && Array.isArray(restored[KEY].rounds)) {
-        restored[KEY].rounds = restored[KEY].rounds.filter(round => {
-          if (typeof round?.expectedKey !== 'string') return true;
-          const msg = findRoundTargetMessage(context.chat, round);
-          return Boolean(msg && textKey(msg.mes) === round.expectedKey);
-        });
-        if (!restored[KEY].rounds.length && !preservedDrafts.length) {
-          delete restored[KEY];
-        }
-      }
-      const hadKey = Object.keys(restored).length > 0;
+      const restored = confirmedMeta.hadKey ? clone(confirmedMeta.value || {}) : {};
       context.chatMetadata = restored;
-      writeMetaSnapshot(chatId, hadKey, restored);
-      confirmedMeta = { chatId, hadKey, value: clone(restored) };
+      writeMetaSnapshot(chatId, confirmedMeta.hadKey, restored);
       return context.chatMetadata;
     }
-    const meta = currentSnapshot.hadKey ? clone(currentSnapshot.value || {}) : {};
+    const snapshot = readMetaSnapshot(chatId);
+    const meta = snapshot.hadKey ? clone(snapshot.value || {}) : {};
     if (meta?.[KEY] && Array.isArray(meta[KEY].rounds)) {
       meta[KEY].rounds = meta[KEY].rounds.filter(round => {
         if (typeof round?.expectedKey !== 'string') return true;
@@ -553,20 +505,19 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
       });
     }
     context.chatMetadata = meta;
-    writeMetaSnapshot(chatId, currentSnapshot.hadKey, meta);
-    confirmedMeta = { chatId, hadKey: currentSnapshot.hadKey, value: clone(meta) };
+    writeMetaSnapshot(chatId, snapshot.hadKey, meta);
+    confirmedMeta = { chatId, hadKey: snapshot.hadKey, value: clone(meta) };
     return context.chatMetadata;
   };
 
   const verifyStarfallSave = async (c, round, text, before, requireRecord = false, options = {}) => {
     assertSameChat(c.chatId);
     const savedMeta = readJson(`${META_PREFIX}${c.chatId}`, {});
-    const expected = options.expectedMeta ?? c.chatMetadata?.[KEY];
-    const expectedRecord = expected?.rounds?.find(item => item.id === round.id);
+    const expectedRecord = c.chatMetadata?.[KEY]?.rounds?.find(item => item.id === round.id);
     const savedRecord = savedMeta?.[KEY]?.rounds?.find(item => item.id === round.id);
     const recordMatches = Boolean(expectedRecord && savedRecord) &&
       JSON.stringify(savedRecord) === JSON.stringify(expectedRecord) &&
-      JSON.stringify(savedMeta?.[KEY]) === JSON.stringify(expected);
+      JSON.stringify(savedMeta?.[KEY]) === JSON.stringify(c.chatMetadata?.[KEY]);
     const mode = options.mode ?? (before === undefined ? 'review-status' : 'body');
     if (requireRecord) {
       if (!recordMatches) throw new SaveConflictError('old', '本地记录尚未保存这次检测或审阅状态。');
@@ -743,27 +694,19 @@ function setupExportModal(ui) {
     },
   });
   const openExport = () => {
-    const store = ruleStore(ui);
-    const settings = ui.c.settings();
-    const payload = store.scope === 'character'
-      ? { rules: store.rules, ruleGroups: store.groups, ungroupedEnabled: store.ungroupedEnabled, ruleExecution: 'review' }
-      : settings;
-    const text = stringifyRuleSet(payload);
+    const text = stringifyRuleSet(ui.c.settings());
     const escText = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const filename = payload.activeBodyPresetName
-      ? `${payload.activeBodyPresetName.replace(/[\\/:*?"<>|]/g, '_')}.json`
-      : `${store.exportPrefix}-${new Date().toISOString().slice(0, 10)}.json`;
-    modal.querySelector('.tr-modal-body').innerHTML = `<p class="tr-meta">已导出 ${store.rules.length} 条规则（不含聊天记录）。点击下方按钮复制，或尝试下载保存。</p><textarea class="tr-sf-export-text" readonly>${escText}</textarea><div class="tr-form-actions">${button('关闭', 'data-action="cancel-sf-export"')}${button('复制 JSON', 'class="tr-primary" data-action="sf-copy-export"')}</div>`;
+    modal.querySelector('.tr-modal-body').innerHTML = `<p class="tr-meta">已导出 ${ui.c.settings().rules.length} 条规则（不含聊天记录）。点击下方按钮复制，或尝试下载保存。</p><textarea class="tr-sf-export-text" readonly>${escText}</textarea><div class="tr-form-actions">${button('关闭', 'data-action="cancel-sf-export"')}${button('复制 JSON', 'class="tr-primary" data-action="sf-copy-export"')}</div>`;
     if (!modal.open) modal.showModal();
     try {
       const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
       const link = document.createElement('a');
       link.href = url;
-      link.download = filename;
+      link.download = `词句修订-规则-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.append(link);
       link.click();
       link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setTimeout(() => URL.revokeObjectURL(url), 0);
     } catch { }
   };
   return { modal, openExport };
@@ -912,7 +855,6 @@ export async function initStarfall() {
     if (action === 'export-rules') {
       e.preventDefault();
       e.stopPropagation();
-      ui.closePopoverMenu?.(false);
       ui.run(() => openExport());
       return;
     }

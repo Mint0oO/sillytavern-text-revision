@@ -1,4 +1,4 @@
-import { DEFAULT_RULES, DEFAULT_RULE_GROUPS, DEFAULT_EXCLUDE_TAGS, ENGINE_VERSION, applySelected, rebuild, ready, hasUnappliedManualEdits, newId, normalizeScope, scopeKey } from './engine.js';
+import { DEFAULT_RULES, DEFAULT_EXCLUDE_TAGS, ENGINE_VERSION, applySelected, rebuild, ready, hasUnappliedManualEdits, newId, normalizeScope, scopeKey } from './engine.js';
 import { scanPrepared } from './scanner.js';
 import { HISTORY_FORMAT_VERSION, compactRound, boundHistory, migrateRounds, upsertRound, mergeBatchHistory, pinnedFloorKeys, stampReviewedMeta, hasReviewedFingerprints, restoreBase, restoreUndoGroups, textKey } from './history-store.js';
 import { effectiveRules, legacyPriorityValues, legacyPriorityRules, migrateRulePriorities } from './rule-groups.js';
@@ -136,32 +136,6 @@ function isEditingInDom(messageId) {
   return typeof document !== 'undefined' && Boolean(document.querySelector?.(`.mes[mesid="${messageId}"] .edit_textarea`));
 }
 
-function isFloorRenderedInDom(index) {
-  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return true;
-  const chatEl = document.getElementById('chat');
-  if (!chatEl || typeof chatEl.querySelector !== 'function') return true;
-  return Boolean(chatEl.querySelector(`.mes[mesid="${index}"]`));
-}
-
-function safeUpdateMessageBlock(c, index, message) {
-  if (typeof c?.updateMessageBlock !== 'function') return;
-  if (!isFloorRenderedInDom(index)) return;
-  try {
-    c.updateMessageBlock(index, message);
-  } catch {
-    // Host DOM rendering errors (e.g. offscreen/truncated floors or modified themes) must never abort saves or rollbacks.
-  }
-}
-
-async function safeEmitMessageEvent(c, type, index) {
-  if (!type || typeof c?.eventSource?.emit !== 'function') return;
-  try {
-    await c.eventSource.emit(type, index);
-  } catch {
-    // Third-party listener errors must not trap saves; assertStable/checkStable validates state immediately after.
-  }
-}
-
 function buildServerBody(c) {
   const group = c.groupId !== undefined && c.groupId !== null && c.groupId !== false;
   const character = c.characters?.[c.characterId];
@@ -241,9 +215,8 @@ export class RevisionController {
     const c = this.context();
     c.extensionSettings[KEY] ??= {};
     const s = c.extensionSettings[KEY];
-    const isFresh = s.rules == null;
     s.rules ??= clone(DEFAULT_RULES);
-    s.ruleGroups ??= isFresh ? clone(DEFAULT_RULE_GROUPS) : [];
+    s.ruleGroups ??= [];
     s.ungroupedEnabled ??= true;
     s.characterRevisionEnabled ??= true;
     s.characterRules ??= [];
@@ -791,7 +764,7 @@ export class RevisionController {
         msg.mes = item.after;
         if (Array.isArray(msg.swipes)) msg.swipes[item.swipeId] = item.after;
         if (item.messageUid) { msg.extra ??= {}; msg.extra[KEY] ??= {}; msg.extra[KEY].id = item.messageUid; }
-        safeUpdateMessageBlock(liveC, liveIndex, msg);
+        liveC.updateMessageBlock(liveIndex, msg);
       }
       if (isMulti) this.runtimeRounds.clear();
       if (kind === 'cleanup') {
@@ -834,7 +807,7 @@ export class RevisionController {
         } else if (items.length) {
           for (const { item, msg, liveIndex } of resolved) {
             if (!restoreMessageFields(msg, item.swipeId, item, item.after, { rollbackUid: true })) clean = false;
-            safeUpdateMessageBlock(liveC, liveIndex, msg);
+            try { liveC.updateMessageBlock(liveIndex, msg); } catch { clean = false; }
           }
           const targetMeta = pending.serverBaseMetaKnown ? pending.serverBaseMeta : pending.localPreMeta;
           if (targetMeta === null) delete liveC.chatMetadata[KEY];
@@ -847,7 +820,7 @@ export class RevisionController {
           if (found && found.message.mes === pending.text && swipeId(found.message) === pending.round.swipeId) {
             found.message.mes = pending.before;
             if (Array.isArray(found.message.swipes)) found.message.swipes[pending.round.swipeId] = pending.before;
-            safeUpdateMessageBlock(liveC, found.index, found.message);
+            liveC.updateMessageBlock(found.index, found.message);
           } else if (!found || found.message.mes !== pending.before) {
             clean = false;
           }
@@ -863,7 +836,6 @@ export class RevisionController {
           throw new Error('回滚时部分内容无法确认恢复，已保持冲突保护，请核对后选择以服务器为准。');
         }
         const metaAfter = liveC.chatMetadata?.[KEY] ?? null;
-        liveC.persistMetadata?.();
         if (pending.serverBaseMetaKnown) this.updateServerBaseline(liveC, pending.serverBaseMeta);
         else this.serverBaseline = { chatKey: startKey, meta: clone(metaAfter), known: false };
         this.pendingSave = null;
@@ -915,7 +887,7 @@ export class RevisionController {
             if (found.message.extra[KEY] !== undefined) { localMsg.extra ??= {}; localMsg.extra[KEY] = clone(found.message.extra[KEY]); }
             else if (localMsg.extra?.[KEY]) delete localMsg.extra[KEY];
           }
-          safeUpdateMessageBlock(c, localFound.index, localMsg);
+          c.updateMessageBlock(localFound.index, localMsg);
         }
       }
       if (!canAlign) {
@@ -981,7 +953,7 @@ export class RevisionController {
         }
         if (!restoreMessageFields(m, item.swipeId, item, item.after, { rollbackUid })) clean = false;
         const idx = c.chat?.indexOf?.(m);
-        if (idx >= 0) safeUpdateMessageBlock(c, idx, m);
+        try { c.updateMessageBlock(idx >= 0 ? idx : item.messageId, m); } catch { clean = false; }
       }
       if (expectedMeta === null || sameJson(c.chatMetadata?.[KEY] ?? null, expectedMeta)) {
         if (preMeta === null) delete c.chatMetadata[KEY];
@@ -1214,7 +1186,7 @@ export class RevisionController {
           expectedMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
           const expectedMetaJson = JSON.stringify(expectedMeta);
 
-          safeUpdateMessageBlock(liveC, round.messageId, m);
+          liveC.updateMessageBlock(round.messageId, m);
           const assertStable = () => {
             if (chatKey(this.context()) !== round.chatKey) throw new Error('保存期间聊天已切换，请重新检测。');
             const nowM = this.target(round, copy.expected, { allowEmpty: true });
@@ -1222,10 +1194,10 @@ export class RevisionController {
               throw new Error('保存期间正文发生变化，请重新检测。');
             }
           };
-          await safeEmitMessageEvent(liveC, liveC.eventTypes?.MESSAGE_EDITED, round.messageId);
+          await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_EDITED, round.messageId);
           assertStable();
-          if (liveC.eventTypes?.MESSAGE_UPDATED) {
-            await safeEmitMessageEvent(liveC, liveC.eventTypes.MESSAGE_UPDATED, round.messageId);
+          if (liveC.eventTypes.MESSAGE_UPDATED) {
+            await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_UPDATED, round.messageId);
             assertStable();
           }
 
@@ -1400,7 +1372,7 @@ export class RevisionController {
           const expectedMetaJson = JSON.stringify(expectedMeta);
 
           for (const item of resolvedItems) {
-            safeUpdateMessageBlock(liveC, item.messageId, item.liveMessage);
+            liveC.updateMessageBlock(item.messageId, item.liveMessage);
           }
           const assertAllStable = () => {
             const nowC = this.context();
@@ -1428,10 +1400,10 @@ export class RevisionController {
             }
           };
           for (const item of resolvedItems) {
-            await safeEmitMessageEvent(liveC, liveC.eventTypes?.MESSAGE_EDITED, item.messageId);
+            await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_EDITED, item.messageId);
             assertAllStable();
-            if (liveC.eventTypes?.MESSAGE_UPDATED) {
-              await safeEmitMessageEvent(liveC, liveC.eventTypes.MESSAGE_UPDATED, item.messageId);
+            if (liveC.eventTypes.MESSAGE_UPDATED) {
+              await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_UPDATED, item.messageId);
               assertAllStable();
             }
           }
