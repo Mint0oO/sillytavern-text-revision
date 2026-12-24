@@ -1,4 +1,4 @@
-import { chatKey, isReply, swipeId, messageVersionKey, swipeBaseline, isDetectionCancelled } from './controller.js';
+import { chatKey, isReply, swipeId, messageVersionKey, swipeBaseline, matchesSwipe, isDetectionCancelled } from './controller.js';
 
 class AutoCommitDeferredError extends Error {
   constructor() { super('面板已打开，自动应用已延后。'); this.name = 'AutoCommitDeferredError'; }
@@ -39,8 +39,8 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
     try { messageId = c.resolveTarget(snapshot.target, { includeUser: false }); } catch { return -1; }
     const message = c.context().chat[messageId];
     if (!isReply(message)) return -1;
-    const sid = swipeId(message), baseline = swipeBaseline(message, sid);
-    return messageId === c.latestReply() && message.mes === snapshot.text && sid === snapshot.swipe && messageVersionKey(message, sid) === snapshot.versionKey && (baseline === snapshot.baseline || baseline === null) ? messageId : -1;
+    const sid = swipeId(message);
+    return messageId === c.latestReply() && message.mes === snapshot.text && sid === snapshot.swipe && messageVersionKey(message, sid) === snapshot.versionKey && matchesSwipe(message, snapshot.baseline) ? messageId : -1;
   };
   const markHandled = snapshot => {
     let messageId = -1;

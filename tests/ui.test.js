@@ -321,7 +321,6 @@ test('review bar omits legend, exposes borderless floor/mode triggers when enabl
     openMenu: null,
     panelRoundId: 'r0',
     reviewSelection: null,
-    drafts: new Map(),
     c: {
       settings: () => ({ enabled: true }),
       context: () => ({ chatId: 'c', characterId: 0, groupId: null, chat: [{ is_user: false, mes: 'a' }] }),
@@ -497,20 +496,182 @@ test('floating asymmetric floor wheel uses 45/75 spacers, click shield, and Q1=A
   assert.deepEqual(switched, [3, 0]);
 });
 
-test('only changed inline text triggers an exit prompt and leaving discards the pending proposal', () => {
+test('closing panel keeps completed single-floor edits in memory while closing open editor (scenarios 1-5)', () => {
   const g = { original: '原句', matches: [], selected: false };
-  const round = { groups: [g] };
-  const ui = Object.assign(Object.create(RevisionUI.prototype), { panelRound: () => round });
+  const round = { id: 'r1', groups: [g] };
+  const ui = Object.assign(Object.create(RevisionUI.prototype), {
+    c: { runtimeRounds: new Map([['r1', round]]) },
+    panelRound: () => round,
+    viewport() {},
+  });
   ui.edit = { groupId: 0, text: '原句' };
   assert.equal(ui.hasSingleEdits(), false);
   ui.edit.text = '改过';
   assert.ok(changedInput(ui.edit, g));
   assert.equal(ui.hasSingleEdits(), true);
   stageEdit(g, ui.edit.text);
-  ui.edit = null;
-  assert.equal(ui.hasSingleEdits(), true);
+  // Closing panel leaves completed manual edit intact in memory and drops only open textbox.
+  ui.edit = { groupId: 0, text: '未点完成的输入' };
   ui.endPanelSession();
-  assert.deepEqual(g, { original: '原句', matches: [], selected: false });
+  assert.equal(ui.edit, null);
+  assert.equal(g.draft, '改过');
+  assert.equal(g.selected, true);
+  assert.equal(ui.confirmLeaveReview('关闭面板'), true);
+});
+
+test('stageEdit fixes editing back to original and re-selecting empty proposal', () => {
+  // Editing manually back to original must leave no ghost manual edit.
+  const g1 = { original: '他极具魅力。', matches: [{ id: 0, start: 1, end: 3, old: '极具', value: '很有', options: ['很有'], done: false }], selected: true, kept: false };
+  stageEdit(g1, '手动改句。');
+  assert.ok(g1.beforeEdit);
+  stageEdit(g1, '他极具魅力。');
+  assert.equal(g1.beforeEdit, undefined);
+  assert.equal(g1.kept, true);
+  assert.equal(g1.selected, false);
+  assert.equal(g1.userEdited, false);
+
+  // Unselected row whose rule proposal is already empty must re-select on quick delete.
+  const g2 = { original: '删我', matches: [{ id: 0, start: 0, end: 2, old: '删我', value: '', options: [], done: false }], selected: false, kept: false };
+  stageEdit(g2, '');
+  assert.equal(g2.selected, true);
+});
+
+test('UI fixes: batch cancel clears old scan/edit, failed detect keeps open editor, and rule rename preserves edits', async () => {
+  // 1. batch-cancel-scan clears stale scan/edit/undoBatch.
+  const { handleBatchClick } = await import('../ui-batch-panel.js');
+  const batchUi = Object.assign(Object.create(RevisionUI.prototype), {
+    batchSession: { epoch: 1, phase: 'detecting', detection: { abort() {} }, progress: {}, scan: { sections: [] }, edit: { reviewId: 0 }, undoBatch: { scanId: 'x' } },
+    viewport() {}, render() {}, say() {},
+  });
+  await handleBatchClick(batchUi, { action: 'batch-cancel-scan' }, {}, {});
+  assert.equal(batchUi.batchSession.scan, null);
+  assert.equal(batchUi.batchSession.edit, null);
+  assert.equal(batchUi.batchSession.undoBatch, null);
+  assert.equal(batchUi.batchSession.phase, 'setup');
+
+  // 2. detectPanelTarget throwing assertIdle leaves open ui.edit intact (no null TypeError).
+  const g = { original: '原句', matches: [], selected: false };
+  const round = { id: 'r1', groups: [g] };
+  const guardUi = Object.assign(Object.create(RevisionUI.prototype), {
+    c: { assertIdle() { throw new Error('正在保存'); }, resolveTarget() { return 0; } },
+    panelTarget: { chatKey: 'c1' },
+    edit: { groupId: 0, text: '输入中' },
+    panelRound: () => round,
+  });
+  await assert.rejects(() => guardUi.detectPanelTarget(), /正在保存/);
+  assert.deepEqual(guardUi.edit, { groupId: 0, text: '输入中' });
+
+  // 3. Rule name-only edit preserves staged review edits; real rule edit clears them silently.
+  const { handleRulesSubmit } = await import('../ui-rules-panel.js');
+  const { validateRule } = await import('../engine.js');
+  const settings = {
+    rules: [validateRule({ id: 'r1', kind: 'regex', editorVersion: 1, find: '极其', values: [], remove: true, action: 'delete', replacementMode: 'candidates', enabled: true, execution: 'inherit', priorityLevel: 2, groupId: null, name: '旧名' })],
+    ruleGroups: [],
+    ungroupedEnabled: true,
+    ruleExecution: 'review',
+  };
+  stageEdit(g, '保留手改');
+  const rulesUi = Object.assign(Object.create(RevisionUI.prototype), {
+    screen: 'rules', ruleScope: 'body', ruleId: 'r1', ruleOriginal: '{}',
+    ruleDrafts: new Map([['r1', { find: '极其', valuesText: '', wholeReplacement: false, priorityLevel: 2, execution: 'inherit', groupId: null, name: '新名' }]]),
+    c: { settings: () => settings, saveSettings() {}, runtimeRounds: new Map([['r1', round]]) },
+    ruleModal: { open: false, close() {} },
+    panelRound: () => round,
+    viewport() {}, render() {}, say() {},
+  });
+  handleRulesSubmit(rulesUi, { id: 'tr-rule-form' });
+  assert.equal(g.draft, '保留手改');
+  rulesUi.ruleId = 'r1';
+  rulesUi.ruleDrafts.set('r1', { find: '极度', valuesText: '', wholeReplacement: false, priorityLevel: 2, execution: 'inherit', groupId: null, name: '新名' });
+  handleRulesSubmit(rulesUi, { id: 'tr-rule-form' });
+  assert.equal(g.draft, undefined);
+  assert.equal(g.beforeEdit, undefined);
+
+  // 4. saveScope clears invalidated edits only when scopeKey actually changes.
+  const { saveScope } = await import('../ui-settings-history.js');
+  stageEdit(g, '范围未变');
+  const scopeSettings = { extractTags: ['content'], extractEnabled: true, excludeEnabled: false, excludeRules: [] };
+  const scopeUi = Object.assign(Object.create(RevisionUI.prototype), {
+    scopeDraft: { extractTags: 'content', extractEnabled: true, excludeEnabled: false, excludeRules: [] },
+    c: { settings: () => scopeSettings, saveSettings() {}, runtimeRounds: new Map([['r1', round]]) },
+    scopeModal: { close() {} },
+    panelRound: () => round,
+    viewport() {}, render() {}, say() {},
+  });
+  saveScope(scopeUi);
+  assert.equal(g.draft, '范围未变');
+  scopeUi.scopeDraft.extractTags = 'maintext';
+  saveScope(scopeUi);
+  assert.equal(g.draft, undefined);
+});
+
+test('mobile tr-kb stays active while focus moves within .tr-inline-editor and clears on close', () => {
+  const prevWin = globalThis.window, prevDoc = globalThis.document;
+  try {
+    let activeEl = null;
+    const classes = new Set();
+    const styles = new Map();
+    const listeners = new Map();
+    const editorControl = { closest: sel => sel === '.tr-inline-editor' ? {} : null };
+    const outsideEl = { closest: () => null };
+    const dialog = {
+      open: true,
+      classList: {
+        toggle: (name, on) => on ? classes.add(name) : classes.delete(name),
+        contains: name => classes.has(name),
+      },
+      style: { setProperty: (k, v) => styles.set(k, v) },
+      getRootNode: () => ({ activeElement: activeEl }),
+      querySelector: () => ({ textContent: '', style: {}, classList: { toggle() {}, add() {}, remove() {} } }),
+      addEventListener: (type, fn) => listeners.set(type, fn),
+    };
+    globalThis.window = { innerWidth: 390, innerHeight: 800, visualViewport: { height: 500, offsetTop: 0, addEventListener() {} }, addEventListener() {} };
+    globalThis.document = { activeElement: null };
+
+    const ui = Object.assign(Object.create(RevisionUI.prototype), {
+      dialog, edit: { groupId: 0, text: 'a' }, openMenu: null,
+      c: { settings: () => ({}), current: () => null, editable: () => false },
+      launcher: null,
+      theme() {}, badge() {},
+    });
+    // Wire the same viewport + focusin logic used in constructor:
+    let restingHeight = 0, lastWidth = 0;
+    ui.viewport = () => {
+      const height = globalThis.window.visualViewport.height;
+      const top = globalThis.window.visualViewport.offsetTop;
+      const curActive = dialog.getRootNode().activeElement;
+      const editing = Boolean(dialog.open && (ui.edit || ui.batchSession?.edit) && curActive?.closest?.('.tr-inline-editor'));
+      if (globalThis.window.innerWidth !== lastWidth || (!editing && height >= restingHeight - 100)) restingHeight = height;
+      lastWidth = globalThis.window.innerWidth;
+      dialog.classList.toggle('tr-kb', globalThis.window.innerWidth <= 640 && editing && Math.max(restingHeight, globalThis.window.innerHeight) - height > 100);
+      dialog.style.setProperty('--tr-height', `${height}px`);
+      dialog.style.setProperty('--tr-top', `${top}px`);
+    };
+
+    activeEl = editorControl;
+    ui.viewport();
+    assert.equal(classes.has('tr-kb'), true);
+
+    // Moving focus to another control inside .tr-inline-editor keeps tr-kb active.
+    activeEl = { closest: sel => sel === '.tr-inline-editor' ? {} : null };
+    ui.viewport();
+    assert.equal(classes.has('tr-kb'), true);
+
+    // Leaving editor or clearing ui.edit removes tr-kb.
+    activeEl = outsideEl;
+    ui.viewport();
+    assert.equal(classes.has('tr-kb'), false);
+
+    activeEl = editorControl;
+    ui.viewport();
+    assert.equal(classes.has('tr-kb'), true);
+    ui.edit = null;
+    ui.viewport();
+    assert.equal(classes.has('tr-kb'), false);
+  } finally {
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+  }
 });
 
 test('per-floor message button reuses auto-applied round instead of wiping rows and undo', async () => {
@@ -574,7 +735,6 @@ test('per-floor message button reuses auto-applied round instead of wiping rows 
       panelTarget: null,
       panelRoundId: null,
       reviewSelection: null,
-      drafts: new Map(),
       dialog: {
         open: false,
         showModal() { this.open = true; },

@@ -192,6 +192,7 @@ export async function finishReviewEdit(ui, text = ui.edit.text) {
   const g = r.groups[ui.edit.groupId];
   stageEdit(g, text, ui.edit.matches);
   ui.edit = null;
+  ui.viewport?.();
   ui.say('');
   ui.refreshReviewRows(r, [g.id]);
 }
@@ -215,11 +216,13 @@ export async function handleReviewClick(ui, data, b, e) {
     if (data.quick === 'restore') { discardEdits([g]); g.kept = true; g.manual = false; g.draft = null; g.userEdited = false; g.selected = false; g.matches.forEach(m => { m.done = true; }); }
     else if (data.quick === 'delete') stageEdit(g, '');
     ui.edit = null;
+    ui.viewport?.();
     ui.refreshReviewRows(r, [id]);
     return true;
   }
   if (data.edit !== undefined) {
     const r = ui.panelRound(); ui.c.target(r); ui.c.assertIdle();
+    if (!ui.c.editable(r)) throw new Error('正文或检测范围已变化，请重新检测。');
     const previousId = ui.edit?.groupId;
     if (ui.edit && previousId !== Number(data.edit)) await ui.finishEdit();
     const id = Number(data.edit), g = r.groups[id];
@@ -237,10 +240,11 @@ export async function handleReviewClick(ui, data, b, e) {
   }
   if (data.keep !== undefined) {
     const r = ui.panelRound(), g = r.groups[Number(data.keep)];
+    discardEdits([g]);
     g.kept = true; g.userEdited = false; g.selected = false; g.matches.forEach(m => { m.done = true; });
-    delete g.beforeEdit;
     g.manual = false; g.draft = null;
     ui.edit = null;
+    ui.viewport?.();
     ui.refreshReviewRows(r, [g.id]);
     return true;
   }
@@ -249,7 +253,7 @@ export async function handleReviewClick(ui, data, b, e) {
     case 'confirm-save': {
       const result = await ui.c.confirmPendingSave();
       const status = typeof result === 'string' ? result : result?.status;
-      if (result?.kind === 'batch' && status === 'saved') {
+      if ((result?.kind === 'batch' || result?.kind === 'cleanup') && status === 'saved') {
         ui.onBatchPendingConfirmed?.(result);
       }
       ui.render();
@@ -265,25 +269,28 @@ export async function handleReviewClick(ui, data, b, e) {
       ui.say('已恢复酒馆正文。');
       return true;
     }
-    case 'finish-review':
-      if (!ui.confirmLeaveReview('完成审阅')) return true;
+    case 'finish-review': {
+      const r = ui.panelRound();
+      await ui.c.finishReview(r);
       ui.clearSingleEdits();
-      await ui.c.finishReview(ui.panelRound());
+      ui.viewport?.();
       ui.say('已完成审阅。'); return true;
+    }
     case 'scan-latest': {
       const latest = ui.c.latestEligibleMessage ? ui.c.latestEligibleMessage('single') : ui.c.latestReply();
       if (latest < 0) throw new Error('当前没有可检测的消息。');
       const includeUser = Boolean(ui.c.includeUserFor?.('single'));
       ui.panelTarget = ui.c.captureTarget(latest, { includeUser }); ui.panelRoundId = null; ui.edit = null;
-      await ui.detectPanelTarget(); return true;
+      await ui.detectPanelTarget({ skipManualConfirm: true }); return true;
     }
     case 'scan': {
       if (!ui.panelTarget) throw new Error('本次面板没有可重新检测的楼层。');
-      await ui.detectPanelTarget(); return true;
+      await ui.detectPanelTarget({ skipManualConfirm: true }); return true;
     }
     case 'cancel-edit': {
       const id = ui.edit.groupId;
       ui.edit = null;
+      ui.viewport?.();
       ui.say('');
       ui.refreshReviewRows(ui.panelRound(), [id]); return true;
     }
@@ -292,10 +299,11 @@ export async function handleReviewClick(ui, data, b, e) {
     case 'apply': ui.say('正在应用并保存……'); await ui.c.commit(ui.panelRound()); ui.say('已应用并确认保存，后续上下文将使用修改稿。'); return true;
     case 'undo': {
       const r = ui.panelRound();
-      if (!ui.confirmLeaveReview('撤销')) return true;
-      ui.clearSingleEdits();
       ui.say('正在撤销并保存……');
       await ui.c.commit(r, { undo: true });
+      ui.edit = null;
+      ui.reviewSelection = null;
+      ui.viewport?.();
       ui.say('已撤销上次应用并确认保存。');
       return true;
     }

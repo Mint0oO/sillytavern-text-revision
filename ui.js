@@ -2,7 +2,7 @@
 import { processed, hasUnappliedManualEdits } from './engine.js';
 import { isDetectionCancelled, chatKey, hasActiveChat, isReply, messageRole } from './controller.js';
 import { isLegacyRule } from './rule-editor.js';
-import { ruleCountText, characterRuleCountText, renderRulesMoreMenu, renderBodyPresetMenu } from './rules-view.js';
+import { ruleCountText, characterRuleCountText, renderRulesMoreMenu, renderBodyPresetMenu, renderPresetActions } from './rules-view.js';
 import { listBodyPresets } from './body-presets.js';
 import { button, icon, dismissActions, createSubmodal, renderChangeLog } from './ui-primitives.js';
 import { createLauncher, syncLauncherTheme, syncLauncherBadge } from './ui-launcher.js';
@@ -71,6 +71,8 @@ export class RevisionUI {
     this.scopeDraft = null;
     this.scopeMode = null;
     this.ruleImport = null;
+    this.ruleImportMeta = null;
+    this.importIntent = null;
     this.returnFocus = null;
     this.panelTarget = null;
     this.panelRoundId = null;
@@ -138,7 +140,13 @@ export class RevisionUI {
     });
     this.importModal = createSubmodal(this.dialog, {
       id: 'tr-import-modal', title: '导入规则集', closeLabel: '关闭导入规则集', closeAction: 'cancel-import', onEvent,
-      onClose: () => { this.ruleImport = null; },
+      onClose: () => { this.ruleImport = null; this.ruleImportMeta = null; },
+    });
+    this.importModal.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || e.isComposing || e.target?.id !== 'tr-import-name') return;
+      e.preventDefault();
+      const submit = this.importModal.querySelector('[data-action="import-replace"]');
+      if (submit && !submit.disabled) this.run(() => importRules(this, 'replace'));
     });
     this.scopeModal = createSubmodal(this.dialog, {
       id: 'tr-scope-modal', title: '检测范围', closeLabel: '关闭检测范围设置', closeAction: 'cancel-scope', onEvent,
@@ -190,11 +198,12 @@ export class RevisionUI {
     });
     this.dialog.addEventListener('cancel', e => {
       if (this.openMenu) { e.preventDefault(); this.closePopoverMenu(true); return; }
-      if (!this.confirmLeaveReview('关闭面板')) {
-        e.preventDefault();
-      }
     });
-    this.dialog.querySelector('.tr-main')?.addEventListener('scroll', () => { if (this.openMenu) this.closePopoverMenu(false); });
+    const main = this.dialog.querySelector('.tr-main');
+    main?.addEventListener('scroll', () => {
+      if (!this.openMenu || this.openMenu.scrollTop === main.scrollTop) return;
+      this.closePopoverMenu(false);
+    });
     this.dialog.addEventListener('close', () => {
       this.closePopoverMenu(false);
       this.scopeDraft = null;
@@ -226,15 +235,28 @@ export class RevisionUI {
       if (this.dialog.open && !['extract', 'exclude'].includes(this.screen) && !(['rules', 'character-rules'].includes(this.screen) && this.ruleId !== null) && !(this.screen === 'character' && this.characterEdit) && !(this.screen === 'review' && this.reviewMode === 'batch' && this.batchSession?.phase === 'detecting')) this.render();
     };
 
+    let restingHeight = 0, lastWidth = 0;
     this.viewport = () => {
       if (this.openMenu) this.closePopoverMenu(false);
       const height = window.visualViewport?.height ?? window.innerHeight;
       const top = window.visualViewport?.offsetTop ?? 0;
+      const activeEl = this.dialog.getRootNode?.().activeElement ?? document.activeElement;
+      const editing = Boolean(this.dialog.open && (this.edit || this.batchSession?.edit) && activeEl?.closest?.('.tr-inline-editor'));
+      if (window.innerWidth !== lastWidth || (!editing && height >= restingHeight - 100)) restingHeight = height;
+      lastWidth = window.innerWidth;
+      this.dialog.classList?.toggle('tr-kb', window.innerWidth <= 640 && editing &&
+        Math.max(restingHeight, window.innerHeight) - height > 100);
       this.dialog.style.setProperty('--tr-height', `${height}px`);
       this.dialog.style.setProperty('--tr-top', `${top}px`);
       this.dialog.style.setProperty('--tr-modal-top', `${top + height / 2}px`);
       this.dialog.style.setProperty('--tr-modal-height', `${Math.max(1, height - 32)}px`);
     };
+    this.dialog.addEventListener('focusin', e => {
+      if (e.target?.closest?.('.tr-inline-editor') || this.dialog.classList?.contains?.('tr-kb')) this.viewport();
+    });
+    this.dialog.addEventListener('focusout', () => {
+      if (this.dialog.classList?.contains?.('tr-kb')) queueMicrotask(() => this.viewport());
+    });
     window.visualViewport?.addEventListener('resize', this.viewport);
     window.visualViewport?.addEventListener('scroll', this.viewport);
     window.addEventListener?.('resize', this.viewport);
@@ -246,9 +268,9 @@ export class RevisionUI {
   async run(action) { try { await action(); } catch (error) { if (!isDetectionCancelled(error)) this.say(error.message, true); } }
   say(text, error = false) {
     const el = this.dialog.querySelector('.tr-status');
-    el.textContent = text;
-    el.classList.toggle('tr-error', error);
     const modals = [this.ruleModal, this.groupModal, this.presetModal, this.scopeModal, this.importModal, this.sourceModal];
+    el.textContent = error && modals.some(modal => modal?.open) ? '' : text;
+    el.classList.toggle('tr-error', error);
     for (const modal of modals) {
       if (!modal) continue;
       const existing = modal.querySelector?.('.tr-modal-error');
@@ -263,6 +285,7 @@ export class RevisionUI {
             body.prepend?.(box);
           }
           box.textContent = text;
+          body.scrollTop = 0;
         }
       } else {
         existing?.remove?.();
@@ -287,9 +310,8 @@ export class RevisionUI {
     return this.panelTarget?.message === message && this.hasSingleEdits();
   }
 
-  confirmLeaveReview(action) {
-    if (!this.hasSingleEdits() && !this.hasUnappliedBatchEdits()) return true;
-    return globalThis.confirm(`${action}会放弃本次尚未应用的手改。继续吗？`);
+  confirmLeaveReview() {
+    return true;
   }
 
   clearSingleEdits() {
@@ -298,6 +320,19 @@ export class RevisionUI {
     discardEdits(round?.undo?.groups);
     this.edit = null;
     this.reviewSelection = null;
+  }
+
+  clearAllInvalidatedEdits() {
+    for (const round of this.c?.runtimeRounds?.values?.() ?? []) {
+      discardEdits(round?.groups);
+      discardEdits(round?.undo?.groups);
+    }
+    this.clearSingleEdits();
+    if (this.batchSession) {
+      this.batchSession.edit = null;
+      for (const section of this.batchSession.scan?.sections ?? []) discardEdits(section.groups);
+    }
+    this.viewport?.();
   }
 
   hasUnappliedBatchEdits() {
@@ -363,7 +398,6 @@ export class RevisionUI {
     return this.c.captureTarget(messageId, { allowUndoable: allowEmpty, includeUser });
   }
   endPanelSession() {
-    this.clearSingleEdits();
     this.panelEpoch++;
     this.panelDetection?.abort();
     this.panelTarget = null;
@@ -376,6 +410,7 @@ export class RevisionUI {
     resetBatchSession(this);
     resetCleanupSession(this);
     this.resetCharacterSession();
+    this.viewport?.();
   }
   resetChat() {
     this.endPanelSession();
@@ -409,7 +444,7 @@ export class RevisionUI {
     this.openMenu = null;
     const layer = this.dialog?.querySelector?.('.tr-popover-layer');
     if (layer) layer.innerHTML = '';
-    this.dialog?.querySelectorAll?.('.tr-floor-trigger, .tr-mode-trigger, .tr-rules-more-trigger, .tr-preset-trigger').forEach(btn => {
+    this.dialog?.querySelectorAll?.('.tr-floor-trigger, .tr-mode-trigger, .tr-rules-more-trigger, .tr-preset-trigger, .tr-preset-manage').forEach(btn => {
       btn.setAttribute('aria-expanded', 'false');
     });
     if (returnFocus && prev?.selector) {
@@ -551,25 +586,21 @@ export class RevisionUI {
     let selector = '';
     if (kind === 'mode') {
       selector = '.tr-mode-trigger';
-      const cur = this.reviewMode;
-      const items = [];
-      items.push(`<button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="single" aria-pressed="${cur === 'single'}"><span class="tr-menu-check" aria-hidden="true">${cur === 'single' ? '✓' : ''}</span><span>当前楼层</span></button>`);
-      if (this.capabilities?.batchReview) {
-        items.push(`<button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="batch" aria-pressed="${cur === 'batch'}"><span class="tr-menu-check" aria-hidden="true">${cur === 'batch' ? '✓' : ''}</span><span>批量审查</span></button>`);
-      }
-      if (this.capabilities?.cleanup) {
-        items.push(`<button type="button" role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="cleanup" aria-pressed="${cur === 'cleanup'}"><span class="tr-menu-check" aria-hidden="true">${cur === 'cleanup' ? '✓' : ''}</span><span>清理标签</span></button>`);
-        const ctx = this.c.context?.();
-        if (this.c.undoCleanup && ctx && this.c.undoCleanup.chatKey === chatKey(ctx)) {
-          items.push('<div class="tr-menu-divider" role="separator"></div>');
-          items.push('<button type="button" role="menuitem" class="tr-popover-item" data-action="cleanup-undo"><span class="tr-menu-check" aria-hidden="true"></span><span>撤销上次清理</span></button>');
-        }
+      const modes = [['single', '当前楼层'], ['batch', '批量审查'], ['cleanup', '清理标签']];
+      const items = modes.filter(([mode]) => mode !== this.reviewMode &&
+        (mode === 'single' || (mode === 'batch' ? this.capabilities.batchReview : this.capabilities.cleanup)))
+        .map(([mode, name]) => button(name, `role="menuitem" class="tr-popover-item" data-action="switch-mode" data-mode="${mode}"`));
+      if (this.capabilities.cleanup && this.c.undoCleanup && this.c.undoCleanup.chatKey === chatKey(this.c.context())) {
+        items.push('<div class="tr-menu-divider" role="separator"></div>', button('撤销上次清理', 'role="menuitem" class="tr-popover-item" data-action="cleanup-undo"'));
       }
       html = `<div class="tr-inline-menu tr-mode-menu" role="menu" aria-label="切换审阅模式">${items.join('')}</div>`;
     } else if (kind === 'rules-more') {
       selector = '.tr-rules-more-trigger';
       const store = ruleStore(this);
-      html = renderRulesMoreMenu({ hasRules: store.rules.length > 0, hasUnsupported: store.rules.some(isLegacyRule) });
+      html = renderRulesMoreMenu({ presetMode: store.scope === 'body' && Boolean(this.capabilities?.bodyPresets), hasRules: store.rules.length > 0, hasUnsupported: store.rules.some(isLegacyRule) });
+    } else if (kind === 'preset-actions') {
+      selector = '.tr-preset-manage';
+      html = renderPresetActions({ canDelete: listBodyPresets(this.c.settings()).length > 1, hasUnsupported: ruleStore(this).rules.some(isLegacyRule) });
     } else if (kind === 'body-preset') {
       selector = '.tr-preset-trigger';
       html = renderBodyPresetMenu(listBodyPresets(this.c.settings()));
@@ -590,8 +621,10 @@ export class RevisionUI {
       ? Math.max(4, Math.floor(trigRect.top - shellRect.top - Math.min(measuredH, maxH) - 4))
       : Math.max(4, Math.min(Math.floor(trigRect.bottom - shellRect.top + 4), Math.max(4, Math.floor(shellH - 52))));
     menu.style.top = `${top}px`;
-    if (kind === 'body-preset') {
-      const left = Math.max(8, Math.floor(trigRect.left - shellRect.left));
+    if (kind === 'body-preset' || kind === 'preset-actions') {
+      const menuW = menu.offsetWidth || 0;
+      const maxLeft = Math.max(8, Math.floor((shellRect.width || 360) - menuW - 8));
+      const left = Math.max(8, Math.min(Math.floor(trigRect.left - shellRect.left), maxLeft));
       menu.style.left = `${left}px`;
       menu.style.right = 'auto';
     } else {
@@ -601,12 +634,11 @@ export class RevisionUI {
     }
     menu.style.maxHeight = `${maxH}px`;
     trigger.setAttribute('aria-expanded', 'true');
-    this.openMenu = { kind, selector };
+    this.openMenu = { kind, selector, scrollTop: this.dialog.querySelector('.tr-main')?.scrollTop };
   }
 
   async switchReviewFloor(messageId) {
     this.c.assertIdle();
-    if (!this.confirmLeaveReview('切换楼层')) return;
     const msg = this.c.context()?.chat?.[messageId];
     const includeUser = Boolean(this.c.includeUserFor?.('single'));
     const targetOk = this.c.isInspectableMessage
@@ -614,8 +646,10 @@ export class RevisionUI {
       : (this.c.isInspectableReply ? this.c.isInspectableReply(msg) : isReply(msg));
     if (!targetOk) throw new Error('所选楼层已不存在或不可检测。');
     const target = this.c.captureTarget(messageId, { allowUndoable: true, includeUser });
-    this.clearSingleEdits();
+    this.edit = null;
+    this.reviewSelection = null;
     this.panelTarget = target;
+    this.viewport?.();
     this.say('');
     const reusable = this.c.freshRound(target);
     if (reusable) {
@@ -626,25 +660,27 @@ export class RevisionUI {
       return;
     }
     this.panelRoundId = null;
-    await this.detectPanelTarget({ skipManualConfirm: false });
+    await this.detectPanelTarget({ skipManualConfirm: true });
   }
 
   async detectPanelTarget({ skipManualConfirm = false } = {}) {
     this.c.assertIdle();
-    if (!skipManualConfirm && !this.confirmLeaveReview('重新检测')) return null;
+    const target = this.panelTarget;
+    const messageId = this.c.resolveTarget(target);
+    const includeUser = target?.role === 'user' || Boolean(this.c.includeUserFor?.('single'));
     this.clearSingleEdits();
+    this.viewport?.();
     this.panelDetection?.abort();
     const detection = new AbortController();
     this.panelDetection = detection;
-    const epoch = this.panelEpoch, target = this.panelTarget;
-    const messageId = this.c.resolveTarget(target);
+    const epoch = this.panelEpoch;
     this.detecting = true;
     this.panelRoundId = null;
     this.edit = null;
     this.say('');
     this.render();
     try {
-      const round = await this.c.detect(messageId, { signal: detection.signal, onReady: readyRound => {
+      const round = await this.c.detect(messageId, { includeUser, signal: detection.signal, onReady: readyRound => {
         if (epoch !== this.panelEpoch || !this.dialog.open || !this.c.sameTarget(target, this.panelTarget)) return;
         this.panelTarget = this.targetForRound(readyRound);
         this.panelRoundId = readyRound.id;
@@ -660,10 +696,11 @@ export class RevisionUI {
     }
   }
   async open(messageId, { force = messageId !== undefined, round = null } = {}) {
-    if (this.dialog.open && !this.confirmLeaveReview('切换审阅内容')) return;
     if (this.dialog.open) {
-      this.clearSingleEdits();
+      this.edit = null;
+      this.reviewSelection = null;
       resetBatchSession(this);
+      this.viewport?.();
     }
     const opening = !this.dialog.open;
     if (opening) {
@@ -678,6 +715,9 @@ export class RevisionUI {
     this.viewport();
     if (opening && this.c.pendingSave && !this.c.busy) {
       const epoch = this.panelEpoch;
+      this.screen = this.c.settings().enabled === false ? 'settings' : 'review';
+      this.reviewMode = 'single';
+      this.render();
       this.say('正在核对上次保存……');
       try {
         const result = await this.c.confirmPendingSave();
@@ -869,18 +909,17 @@ export class RevisionUI {
       return;
     }
     const b = e.target.closest('button');
-    if (this.openMenu && !e.target.closest?.('.tr-inline-menu, .tr-floor-wheel-wrap') && !['toggle-floor-menu', 'toggle-mode-menu', 'toggle-rules-more', 'toggle-preset-menu'].includes(b?.dataset?.action)) {
+    if (this.openMenu && !e.target.closest?.('.tr-inline-menu, .tr-floor-wheel-wrap') && !['toggle-floor-menu', 'toggle-mode-menu', 'toggle-rules-more', 'toggle-preset-menu', 'toggle-preset-actions'].includes(b?.dataset?.action)) {
       this.closePopoverMenu(false);
     }
     if (!b || b.disabled || b.type === 'submit') return;
     const data = b.dataset;
 
-    if ((this.openMenu?.kind === 'rules-more' && e.target.closest?.('.tr-rules-more-menu')) || (this.openMenu?.kind === 'body-preset' && e.target.closest?.('.tr-preset-menu'))) {
+    if (['rules-more', 'body-preset', 'preset-actions'].includes(this.openMenu?.kind) && e.target.closest?.('.tr-inline-menu')) {
       this.closePopoverMenu(false);
     }
 
     if (data.action === 'close') {
-      if (!this.confirmLeaveReview('关闭面板')) return;
       this.dialog.close();
       return;
     }
@@ -902,6 +941,10 @@ export class RevisionUI {
     }
     if (data.action === 'toggle-rules-more') {
       this.openPopoverMenu('rules-more', b);
+      return;
+    }
+    if (data.action === 'toggle-preset-actions' && this.capabilities?.bodyPresets) {
+      this.openPopoverMenu('preset-actions', b);
       return;
     }
     if (data.action === 'toggle-preset-menu' && this.capabilities?.bodyPresets) {
@@ -933,11 +976,22 @@ export class RevisionUI {
       if (nextMode === 'batch' && !this.capabilities?.batchReview) return;
       if (nextMode === 'cleanup' && !this.capabilities?.cleanup) return;
       if (nextMode === this.reviewMode) return;
-      if (!this.confirmLeaveReview('切换模式')) return;
-      if (this.reviewMode === 'single') this.clearSingleEdits();
+      if (this.reviewMode === 'single') {
+        this.edit = null;
+        this.reviewSelection = null;
+        this.viewport?.();
+      }
       if (this.reviewMode === 'batch') {
+        if (this.batchSession.phase === 'detecting') {
+          this.batchSession.epoch++;
+          this.batchSession.detection?.abort();
+          this.batchSession.detection = null;
+          this.batchSession.progress = null;
+          this.batchSession.phase = 'setup';
+        }
         this.batchSession.edit = null;
         for (const section of this.batchSession.scan?.sections ?? []) discardEdits(section.groups);
+        this.viewport?.();
       }
       this.reviewMode = nextMode;
       this.say('');
@@ -946,11 +1000,11 @@ export class RevisionUI {
       } else if (nextMode === 'cleanup' && !this.cleanupSession.snapshot && this.cleanupSession.phase === 'setup') {
         loadCleanupSnapshot(this);
       }
-      if (nextMode === 'single' && this.panelTarget && !this.c.pendingSave) {
+      if (nextMode === 'single' && this.c.settings().enabled !== false && this.panelTarget && !this.c.pendingSave) {
         const current = this.c.freshRound(this.panelTarget);
         this.panelRoundId = current?.id ?? null;
         if (!current && (this.targetFloor() ?? -1) >= 0 && this.panelTarget.message?.mes?.trim()) {
-          await this.detectPanelTarget();
+          await this.detectPanelTarget({ skipManualConfirm: true });
           return;
         }
       }

@@ -326,6 +326,9 @@ export async function applyCleanup(ui, undo = false) {
     ui.say('正在撤销上次清理并保存……');
     const res = await ui.c.commitCleanup(null, { undo: true, undoCleanup: ui.c.undoCleanup });
     ui.cleanupNotice = null;
+    ui.edit = null;
+    ui.reviewSelection = null;
+    ui.viewport?.();
     ui.render();
     ui.say(`已撤销 ${res.changed} 层的标签清理并确认保存。`);
     return;

@@ -90,3 +90,30 @@ test('optional rule names survive export/import and do not bypass deduplication'
   assert.equal(appended.skipped, 1);
   assert.equal(appended.rules[0].name, '程度词');
 });
+
+test('presetName round-trips in rule-set JSON and append merges same-name groups case-insensitively while ignoring legacy rules', () => {
+  const exported = createRuleSet({ activeBodyPresetName: '小说常用', ruleExecution: 'review', rules: [], ruleGroups: [] });
+  assert.equal(exported.presetName, '小说常用');
+  assert.equal(parseRuleSet(JSON.stringify(exported)).presetName, '小说常用');
+  assert.equal(Object.hasOwn(parseRuleSet(JSON.stringify({ ...exported, presetName: '   ' })), 'presetName'), false);
+
+  const legacy = { id: 'legacy-1', kind: 'pattern', find: '像{A}一样', values: [], remove: true, enabled: true };
+  const existingGroups = [{ id: 'g-local', name: 'Style', enabled: true, execution: 'review' }];
+  const existing = [legacy, { ...regexRule('极其', ['很']), groupId: 'g-local' }];
+  const imported = {
+    ruleExecution: 'auto',
+    groups: [{ id: 'g-foreign', name: 'style', enabled: true, execution: 'auto' }],
+    rules: [
+      { ...regexRule('极其', ['很']), groupId: 'g-foreign' },
+      { ...regexRule('极度', []), groupId: 'g-foreign' },
+    ],
+  };
+  const appended = applyRuleSet(existing, imported, 'append', existingGroups);
+  assert.equal(appended.groups.length, 1);
+  assert.equal(appended.groups[0].id, 'g-local');
+  assert.equal(appended.added, 1);
+  assert.equal(appended.skipped, 1);
+  assert.equal(appended.rules.length, 3);
+  assert.equal(appended.rules[0].id, 'legacy-1');
+  assert.equal(appended.rules[2].groupId, 'g-local');
+});

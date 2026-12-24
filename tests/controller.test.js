@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RevisionController, KEY, SaveConflictError, verifyChatSave } from '../controller.js';
+import { RevisionController, KEY, SaveConflictError, verifyChatSave, verifyBatchChatSave, swipeBaseline } from '../controller.js';
 import { stageEdit, discardEdits } from '../ui-drafts.js';
-import { DEFAULT_RULES, ENGINE_VERSION, validateRule } from '../engine.js';
+import { DEFAULT_RULES, ENGINE_VERSION, validateRule, scopeKey } from '../engine.js';
 import { createRuleDraft, simpleRule } from '../rule-editor.js';
 
 function fixture() {
@@ -521,5 +521,176 @@ test('pending saves in two chats stay isolated through reload', () => {
   } finally {
     if (prev === undefined) delete globalThis.sessionStorage;
     else globalThis.sessionStorage = prev;
+  }
+});
+
+test('commit and finishReview queued behind persistDraft roll back as old instead of locking as diverged', async () => {
+  for (const action of ['commit', 'finishReview']) {
+    let serverChat = null, serverMeta = null, failNext = false;
+    let releaseDraft, draftEntered;
+    const draftReady = new Promise(r => { draftEntered = r; });
+    let draftCalls = 0;
+    const ctx = {
+      chatId: `queue-${action}`, characterId: 0, groupId: null,
+      chat: [{ is_user: false, mes: '你极其疲惫。', swipe_id: 0, swipes: ['你极其疲惫。'], extra: {} }],
+      chatMetadata: {}, extensionSettings: {},
+      eventTypes: { MESSAGE_EDITED: 'edited', MESSAGE_UPDATED: 'updated' },
+      eventSource: { async emit() {} }, updateMessageBlock() {}, saveSettingsDebounced() {},
+      async saveChat() {
+        draftCalls++;
+        if (draftCalls === 1) {
+          draftEntered();
+          await new Promise(r => { releaseDraft = r; });
+          serverChat = structuredClone(ctx.chat);
+          serverMeta = structuredClone(ctx.chatMetadata);
+          return;
+        }
+        if (!failNext) {
+          serverChat = structuredClone(ctx.chat);
+          serverMeta = structuredClone(ctx.chatMetadata);
+        }
+      },
+    };
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: true, json: async () => [{ chat_metadata: serverMeta }, ...serverChat] });
+    try {
+      const ctl = new RevisionController(
+        () => ctx,
+        (c, r, t, b, _u, o) => verifyChatSave({ ...c, getRequestHeaders: () => ({}) }, r, t, b, false, o),
+      );
+      serverChat = structuredClone(ctx.chat);
+      serverMeta = structuredClone(ctx.chatMetadata);
+      ctl.ensureServerBaseline(ctx);
+      const round = await ctl.detect(0, { persist: false });
+      const draftTask = ctl.persistDraft();
+      await draftReady;
+      failNext = true;
+      const opTask = action === 'commit' ? ctl.commit(round) : ctl.finishReview(round);
+      releaseDraft();
+      await draftTask;
+      await assert.rejects(opTask, /未能确认/);
+      assert.equal(ctl.pendingSave, null, `${action} queued behind persistDraft must cleanly roll back as old, not lock as diverged`);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+});
+
+test('finishReview reload recovery preserves swipes on old rollback and verifies stale swipeBaseline', async () => {
+  const prev = globalThis.sessionStorage, store = new Map();
+  globalThis.sessionStorage = { getItem: k => store.get(k), setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) };
+  const prevFetch = globalThis.fetch;
+  try {
+    const f = fixture();
+    f.ctx.chat[0].swipes = ['另一个版本。', '旧的同步副本。'];
+    const serverMessages = structuredClone(f.ctx.chat);
+    let serverMeta = structuredClone(f.ctx.chatMetadata);
+    const round = await f.ctl.detect(0, { persist: true });
+    assert.ok(round.swipeBaseline);
+    serverMessages[0] = structuredClone(f.ctx.chat[0]);
+    serverMeta = structuredClone(f.ctx.chatMetadata);
+
+    globalThis.fetch = async () => ({ ok: true, json: async () => [{ chat_metadata: serverMeta }, ...serverMessages] });
+    f.ctl.verifySave = (c, r, text, before, _u, opts) => verifyChatSave({ ...c, getRequestHeaders: () => ({}) }, r, text, before, false, opts);
+    f.fail();
+    f.ctx.saveChat = async () => { throw new Error('network drop'); };
+    await assert.rejects(() => f.ctl.finishReview(round), /未能确认审阅状态/);
+    assert.ok(f.ctl.pendingSave);
+
+    // Reload controller from sessionStorage and confirm old rollback does not touch swipes.
+    const reloaded = new RevisionController(() => f.ctx);
+    reloaded.verifySave = f.ctl.verifySave;
+    const res = await reloaded.confirmPendingSave();
+    assert.equal(res.status, 'old');
+    assert.equal(f.ctx.chat[0].swipes[1], '旧的同步副本。');
+    assert.equal(reloaded.pendingSave, null);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prev === undefined) delete globalThis.sessionStorage;
+    else globalThis.sessionStorage = prev;
+  }
+});
+
+test('freshRound on emptied floor keeps undo after rule change but rejects tampered swipe', async () => {
+  const f = fixture();
+  f.ctx.chat[0].mes = '极其';
+  f.ctx.chat[0].swipes = ['另一个版本。', '极其'];
+  const round = await f.ctl.detect(0, { persist: true });
+  await f.ctl.commit(round);
+  assert.equal(f.ctx.chat[0].mes, '');
+  const emptiedTarget = f.ctl.captureTarget(0, { allowUndoable: true });
+  assert.ok(f.ctl.freshRound(emptiedTarget));
+
+  // Changing rules still allows reusing emptied floor for undo.
+  f.ctl.settings().rules[0].values = ['很'];
+  f.ctl.settings().rules[0].remove = false;
+  f.ctl.settings().rules[0].action = 'replace';
+  assert.equal(f.ctl.editable(round), false);
+  assert.ok(f.ctl.freshRound(emptiedTarget));
+
+  // Externally tampering active swipe invalidates freshRound reuse.
+  f.ctx.chat[0].swipes[1] = '外部改动';
+  assert.equal(f.ctl.freshRound(emptiedTarget), null);
+});
+
+test('ambiguous swipe floors support full-chain detect, commit, verify, undo, and batch while keeping swipes untouched', async () => {
+  const prevFetch = globalThis.fetch;
+  try {
+    const cases = [
+      { label: 'missing swipe_id with multiple swipes', msg: { is_user: false, mes: '你极其疲惫。', swipes: ['甲', '乙'], extra: {} } },
+      { label: 'out-of-range swipe_id', msg: { is_user: false, mes: '你极其疲惫。', swipe_id: 5, swipes: ['甲', '乙'], extra: {} } },
+    ];
+    for (const tc of cases) {
+      let diskChat = null, diskMeta = null, failSave = false;
+      const ctx = {
+        chatId: `amb-${tc.label}`, characterId: 0, groupId: null,
+        chat: [structuredClone(tc.msg)],
+        chatMetadata: {}, extensionSettings: {},
+        eventTypes: { MESSAGE_EDITED: 'edited', MESSAGE_UPDATED: 'updated' },
+        eventSource: { async emit() {} }, updateMessageBlock() {}, saveSettingsDebounced() {},
+        async saveChat() { if (!failSave) { diskChat = structuredClone(ctx.chat); diskMeta = structuredClone(ctx.chatMetadata); } },
+      };
+      const originalSwipes = structuredClone(tc.msg.swipes);
+      diskChat = structuredClone(ctx.chat); diskMeta = structuredClone(ctx.chatMetadata);
+      globalThis.fetch = async () => ({ ok: true, json: async () => [{ chat_metadata: diskMeta }, ...diskChat] });
+
+      const ctl = new RevisionController(
+        () => ctx,
+        (c, r, t, b, _u, o) => verifyChatSave({ ...c, getRequestHeaders: () => ({}) }, r, t, b, false, o),
+        { verifyBatchSave: (c, p, e, o) => verifyBatchChatSave({ ...c, getRequestHeaders: () => ({}) }, p, e, o) },
+      );
+
+      // Single-floor: auto-commit skips ambiguous, manual commit + verify + undo succeed.
+      const round = await ctl.detect(0, { persist: true });
+      assert.ok(swipeBaseline(ctx.chat[0]).startsWith('ambiguous:'));
+      assert.equal(await ctl.commit(round, { automatic: true }), 0);
+
+      // Old rollback keeps swipes untouched.
+      failSave = true;
+      await assert.rejects(() => ctl.commit(round), /未能确认保存成功/);
+      assert.deepEqual(ctx.chat[0].swipes, originalSwipes);
+      assert.equal(ctx.chat[0].mes, '你极其疲惫。');
+
+      // Real commit succeeds & verifies without conflict, preserving swipes.
+      failSave = false;
+      await ctl.commit(round);
+      assert.equal(ctx.chat[0].mes, '你疲惫。');
+      assert.deepEqual(ctx.chat[0].swipes, originalSwipes);
+
+      // Undo succeeds & verifies without conflict, preserving swipes.
+      await ctl.commit(round, { undo: true });
+      assert.equal(ctx.chat[0].mes, '你极其疲惫。');
+      assert.deepEqual(ctx.chat[0].swipes, originalSwipes);
+
+      // Batch commit succeeds & verifies without conflict, preserving swipes.
+      const batchRound = { ...structuredClone(round), groups: round.groups.map((g, i) => ({ ...structuredClone(g), selected: true, kept: false, reviewId: i })) };
+      const batchScan = { id: 'bs-amb', chatKey: JSON.stringify([null, 0, ctx.chatId]), engineVersion: ENGINE_VERSION, rulesKey: round.rulesKey, scope: round.scope, scopeKey: scopeKey(round.scope), includeUser: false, sections: [{ id: 's0', floorId: 0, target: ctl.captureTarget(0), role: 'assistant', swipeMode: 'swipes', swipeId: round.swipeId, versionKey: round.versionKey, swipeBaseline: round.swipeBaseline, base: '你极其疲惫。', before: '你极其疲惫。', round: batchRound, groups: batchRound.groups }] };
+      const batchRes = await ctl.commitBatch(batchScan);
+      assert.equal(batchRes.changed, 1);
+      assert.equal(ctx.chat[0].mes, '你疲惫。');
+      assert.deepEqual(ctx.chat[0].swipes, originalSwipes);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
   }
 });

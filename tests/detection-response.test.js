@@ -19,7 +19,7 @@ function fixture() {
   const ctl = new RevisionController(() => ctx, async () => {});
   const ui = Object.assign(Object.create(RevisionUI.prototype), {
     c: ctl, screen: 'review', panelEpoch: 1, panelTarget: ctl.captureTarget(0),
-    panelRoundId: null, detecting: false, edit: null, drafts: new Map(),
+    panelRoundId: null, detecting: false, edit: null,
     dialog: { open: true }, html: '', status: '', renders: 0,
     say(text) { this.status = text; },
     body(html) { this.html = html; },

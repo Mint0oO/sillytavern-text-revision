@@ -9,7 +9,21 @@ function restoreProposal(group) {
 }
 
 export function stageEdit(group, text, matches = group.matches) {
-  if (text === proposal(group)) return;
+  if (text === proposal(group)) {
+    if (ready(group)) group.selected = true;
+    return;
+  }
+  if (text === (group.applied ?? group.original)) {
+    if (group.beforeEdit) restoreProposal(group);
+    group.kept = true;
+    group.manual = false;
+    group.draft = null;
+    group.userEdited = false;
+    group.selected = false;
+    group.matches.forEach(m => { m.done = true; });
+    delete group.beforeEdit;
+    return;
+  }
   group.beforeEdit ??= structuredClone(group);
   const previous = group.beforeEdit;
   if (text === proposal(previous)) {
@@ -18,7 +32,6 @@ export function stageEdit(group, text, matches = group.matches) {
   }
   group.matches = structuredClone(matches);
   group.kept = false;
-  group.manual = false;
   group.manual = text !== proposal(group);
   group.draft = text;
   group.userEdited = true;

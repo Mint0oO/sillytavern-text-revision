@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderRulesView, renderRulesMoreMenu, summarizeRuleFind, ruleCountText, ruleExecutionStatus } from '../rules-view.js';
+import { renderRulesView, renderRulesMoreMenu, renderBodyPresetMenu, renderPresetActions, summarizeRuleFind, ruleCountText, ruleExecutionStatus } from '../rules-view.js';
 
 test('collapsed rule summaries hide regex group internals and preserve literal parentheses', () => {
   assert.equal(summarizeRuleFind('不是([^，。！？]+)，而是([^。！？]+)'), '不是*，而是*');
@@ -135,4 +135,30 @@ test('named rules display their name while preserving regex tooltip and search m
   });
   assert.match(charHtml, />转折句式</);
   assert.match(charHtml, />死死地\?</);
+});
+
+test('preset bar separates switch and manage menus, shows rule counts, and switches more-menu to append-only in preset mode', () => {
+  const bar = renderRulesView([], { search: '' }, 'review', {}, { showBodyPresets: true, activeBodyPresetName: '测试预设' });
+  assert.match(bar, /class="tr-bar tr-preset-bar"/);
+  assert.match(bar, /class="tr-preset-tools"/);
+  assert.match(bar, /class="tr-bar-btn tr-preset-trigger" data-action="toggle-preset-menu"/);
+  assert.match(bar, /class="tr-bar-btn tr-preset-manage" data-action="toggle-preset-actions"/);
+
+  const presetMenu = renderBodyPresetMenu([
+    { id: 'p1', name: '测试预设', active: true, ruleCount: 5 },
+    { id: 'p2', name: '备用预设', active: false, ruleCount: 0 },
+  ]);
+  assert.match(presetMenu, /class="tr-inline-menu tr-preset-menu"/);
+  assert.match(presetMenu, /role="menuitemradio"[^>]*data-preset-id="p1" aria-checked="true"[^>]*>.*<small>5 条<\/small>/);
+  assert.match(presetMenu, /role="menuitemradio"[^>]*data-preset-id="p2" aria-checked="false"[^>]*>.*<small>0 条<\/small>/);
+
+  const actionsDisabled = renderPresetActions({ canDelete: false, hasUnsupported: true });
+  assert.match(actionsDisabled, /class="tr-inline-menu tr-preset-actions"/);
+  assert.match(actionsDisabled, /data-action="import-preset"/);
+  assert.match(actionsDisabled, /data-action="export-rules-raw"/);
+  assert.match(actionsDisabled, /data-action="delete-body-preset" disabled/);
+
+  const presetMore = renderRulesMoreMenu({ presetMode: true, hasRules: true, hasUnsupported: false });
+  assert.match(presetMore, />追加导入规则</);
+  assert.doesNotMatch(presetMore, /data-action="export-rules"/);
 });

@@ -30,26 +30,39 @@ export const hasConsistentSwipe = (message, sid = swipeId(message), expectedText
   const slot = message.swipes[sid];
   return slot === undefined || slot === expectedText;
 };
+export const isAmbiguousSwipeBaseline = baseline => typeof baseline === 'string' && baseline.startsWith('ambiguous:');
+const swipesFingerprint = swipes => textKey(JSON.stringify(swipes));
 // The host may update mes without refreshing the active swipe. Remember the
 // discrepancy at scan time so a later edit to that slot is still detected.
 export function swipeBaseline(message, sid = swipeId(message)) {
   if (!Array.isArray(message?.swipes)) return null;
   if (!Number.isSafeInteger(sid) || sid < 0 || sid > message.swipes.length ||
-      (message.swipe_id == null && message.swipes.length > 1)) return 'ambiguous';
+      (message.swipe_id == null && message.swipes.length > 1)) return `ambiguous:${swipesFingerprint(message.swipes)}`;
   const slot = message.swipes[sid];
   if (slot === message.mes) return null;
-  if (slot != null && typeof slot !== 'string') return 'ambiguous';
+  if (slot != null && typeof slot !== 'string') return `ambiguous:${swipesFingerprint(message.swipes)}`;
   return [message.swipes.length, typeof slot, textKey(slot)].join(':');
 }
 
-function matchesSwipe(message, baseline) {
+export function matchesSwipe(message, baseline) {
   const current = swipeBaseline(message);
-  return current === (baseline ?? null) || (baseline != null && baseline !== 'ambiguous' && current === null);
+  if (isAmbiguousSwipeBaseline(baseline)) return current === baseline;
+  return current === (baseline ?? null) || (baseline != null && !isAmbiguousSwipeBaseline(current) && current === null);
 }
 
 function matchesPreviousSwipe(message, item) {
   if (!Array.isArray(message.swipes)) return !item?.hadSwipes;
+  if (item?.preserveSwipes) return swipesFingerprint(message.swipes) === item.swipesKey;
   return item?.hadSwipes ? message.swipes[item.swipeId] === item.swipeText : hasConsistentSwipe(message);
+}
+
+function matchesAfterSwipe(message, sid, afterText, item, round) {
+  const preserve = Boolean(item?.preserveSwipes || isAmbiguousSwipeBaseline(round?.swipeBaseline));
+  if (preserve) {
+    const expectedKey = item?.swipesKey ?? (isAmbiguousSwipeBaseline(round?.swipeBaseline) ? round.swipeBaseline.slice('ambiguous:'.length) : null);
+    return Boolean(Array.isArray(message?.swipes) && expectedKey && swipesFingerprint(message.swipes) === expectedKey);
+  }
+  return hasStrictSwipe(message, sid, afterText);
 }
 
 export const hasStrictSwipe = (message, sid = swipeId(message), expectedText = message?.mes) => {
@@ -114,6 +127,7 @@ const sameJson = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? nul
 
 function snapshotMessageFields(m, sid) {
   const hasSwipes = Array.isArray(m?.swipes);
+  const preserveSwipes = isAmbiguousSwipeBaseline(swipeBaseline(m, sid));
   const hadExtra = Boolean(m && Object.hasOwn(m, 'extra') && m.extra && typeof m.extra === 'object');
   const hadKeyExtra = Boolean(hadExtra && Object.hasOwn(m.extra, KEY));
   const hadTokenCount = Boolean(hadExtra && Object.hasOwn(m.extra, 'token_count'));
@@ -122,6 +136,8 @@ function snapshotMessageFields(m, sid) {
   return {
     mes: m?.mes,
     hadSwipes: hasSwipes,
+    preserveSwipes,
+    swipesKey: hasSwipes ? swipesFingerprint(m.swipes) : null,
     swipeLength: hasSwipes ? m.swipes.length : undefined,
     swipeText: hasSwipes ? m.swipes[sid] : undefined,
     hadTokenCount,
@@ -139,7 +155,9 @@ function restoreMessageFields(m, sid, item, afterText, { rollbackUid = false } =
   if (m.mes === afterText) m.mes = item.before;
   else if (m.mes !== item.before) clean = false;
 
-  if (item.hadSwipes && Array.isArray(m.swipes)) {
+  if (item.preserveSwipes) {
+    if (!Array.isArray(m.swipes) || (item.swipesKey && swipesFingerprint(m.swipes) !== item.swipesKey)) clean = false;
+  } else if (item.hadSwipes && Array.isArray(m.swipes)) {
     if (m.swipes[sid] === afterText) {
       if (item.swipeText !== undefined) m.swipes[sid] = item.swipeText;
       else if (item.swipeLength === undefined) m.swipes[sid] = item.before;
@@ -181,7 +199,7 @@ function isFloorRenderedInDom(index) {
 
 function safeUpdateMessageBlock(c, index, message) {
   if (typeof c?.updateMessageBlock !== 'function') return;
-  if (!isFloorRenderedInDom(index)) return;
+  if (!c.capabilities?.detachedMessageUpdate && !isFloorRenderedInDom(index)) return;
   try {
     c.updateMessageBlock(index, message);
   } catch {
@@ -397,12 +415,7 @@ export class RevisionController {
     if (!metadata?.rounds) return false;
     const stored = metadata.rounds.find(item => item.id === round.id);
     if (!stored) { this.runtimeRounds.delete(round.id); return false; }
-    if (mode === 'draft') {
-      if (stored.logOnly || stored.expectedKey !== textKey(round.expected)) {
-        this.runtimeRounds.delete(round.id);
-        return false;
-      }
-    } else if (expectedPrevKey !== null) {
+    if (expectedPrevKey !== null) {
       if (stored.logOnly || stored.expectedKey !== expectedPrevKey) {
         this.runtimeRounds.delete(round.id);
         return false;
@@ -449,7 +462,7 @@ export class RevisionController {
           cleanupSummary: p.cleanupSummary ?? null,
           text: p.text,
           before: p.before,
-          identity: p.round ? { id: p.round.id, messageUid: p.round.messageUid, messageId: p.round.messageId, role: p.round.role ?? null, swipeMode: p.round.swipeMode ?? null, swipeId: p.round.swipeId, versionKey: p.round.versionKey, reviewed: p.round.reviewed } : p.identity,
+          identity: p.round ? { id: p.round.id, messageUid: p.round.messageUid, messageId: p.round.messageId, role: p.round.role ?? null, swipeMode: p.round.swipeMode ?? null, swipeId: p.round.swipeId, versionKey: p.round.versionKey, reviewed: p.round.reviewed, swipeBaseline: p.round.swipeBaseline ?? null, hadPersistedUid: Boolean(p.hadPersistedUid ?? p.identity?.hadPersistedUid) } : p.identity,
           localPreMeta: p.localPreMeta ?? null,
           serverBaseMeta: p.serverBaseMeta ?? null,
           serverBaseMetaKnown: Boolean(p.serverBaseMetaKnown),
@@ -468,6 +481,8 @@ export class RevisionController {
             after: it.after,
             floorLabel: it.floorLabel,
             hadSwipes: Boolean(it.hadSwipes),
+            preserveSwipes: Boolean(it.preserveSwipes),
+            swipesKey: it.swipesKey ?? null,
             swipeText: it.swipeText,
             swipeLength: it.swipeLength,
             hadTokenCount: Boolean(it.hadTokenCount),
@@ -496,9 +511,8 @@ export class RevisionController {
     const uid = message.extra?.[KEY]?.id;
     if (!uid) return false;
     const sid = swipeId(message), vKey = messageVersionKey(message, sid);
-    if (!hasConsistentSwipe(message, sid, message.mes)) return false;
     const rounds = this.history();
-    const round = rounds.findLast(r => !r.logOnly && r.messageUid === uid && r.versionKey === vKey && r.expected === message.mes && Boolean(r.undo));
+    const round = rounds.findLast(r => !r.logOnly && r.messageUid === uid && r.versionKey === vKey && r.expected === message.mes && Boolean(r.undo) && matchesSwipe(message, r.swipeBaseline));
     return Boolean(round);
   }
   isInspectableReply(message) {
@@ -557,7 +571,7 @@ export class RevisionController {
     if (!uid) return null;
     const sid = swipeId(message), vKey = messageVersionKey(message, sid);
     const round = this.history().findLast(item => !item.logOnly && item.messageUid === uid && item.swipeId === sid && item.versionKey === vKey && item.expected === message.mes);
-    return round && (this.editable(round) || (round.undo && round.expected === '')) ? round : null;
+    return round && (this.editable(round) || (round.expected === '' && this.canUndoRound(round))) ? round : null;
   }
   assertIdle() {
     if (this.busy) throw new Error('正在保存，请稍候。');
@@ -739,22 +753,30 @@ export class RevisionController {
           throw new Error(modeLabel === '回滚' ? '服务器仍是旧稿，但本地正文已被外部修改；插件不会覆盖本地正文。' : '检测到本地正文已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
         }
         if (Array.isArray(msg.swipes)) {
-          if (!Number.isInteger(sid) || sid < 0 || sid > msg.swipes.length) {
-            pending.status = 'diverged';
-            this.savePendingState();
-            throw new Error(`${item.floorLabel ?? ''} 回复版本槽位异常，已保留冲突状态。`);
-          }
-          const slot = msg.swipes[sid];
-          if (slot !== undefined && slot !== item.after && slot !== item.before && slot !== item.swipeText) {
-            pending.status = 'diverged';
-            this.savePendingState();
-            throw new Error(modeLabel === '回滚' ? '服务器仍是旧稿，但本地回复版本已被外部修改；插件不会覆盖。' : '检测到本地回复版本已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
-          }
-          // Both mes and active swipe slot must agree (never mix before & after).
-          if (slot !== undefined && slot !== msg.mes && !(msg.mes === item.before && slot === item.swipeText)) {
-            pending.status = 'diverged';
-            this.savePendingState();
-            throw new Error(`${item.floorLabel ?? ''} 正文与回复版本状态不一致，已保留冲突状态。`);
+          if (item.preserveSwipes) {
+            if (item.swipesKey && swipesFingerprint(msg.swipes) !== item.swipesKey) {
+              pending.status = 'diverged';
+              this.savePendingState();
+              throw new Error(`${item.floorLabel ?? ''} 候选回复列表已变化，已保留冲突状态。`);
+            }
+          } else {
+            if (!Number.isInteger(sid) || sid < 0 || sid > msg.swipes.length) {
+              pending.status = 'diverged';
+              this.savePendingState();
+              throw new Error(`${item.floorLabel ?? ''} 回复版本槽位异常，已保留冲突状态。`);
+            }
+            const slot = msg.swipes[sid];
+            if (slot !== undefined && slot !== item.after && slot !== item.before && slot !== item.swipeText) {
+              pending.status = 'diverged';
+              this.savePendingState();
+              throw new Error(modeLabel === '回滚' ? '服务器仍是旧稿，但本地回复版本已被外部修改；插件不会覆盖。' : '检测到本地回复版本已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
+            }
+            // Both mes and active swipe slot must agree (never mix before & after).
+            if (slot !== undefined && slot !== msg.mes && !(msg.mes === item.before && slot === item.swipeText)) {
+              pending.status = 'diverged';
+              this.savePendingState();
+              throw new Error(`${item.floorLabel ?? ''} 正文与回复版本状态不一致，已保留冲突状态。`);
+            }
           }
         }
         resolved.push({ item, msg, liveIndex });
@@ -775,7 +797,7 @@ export class RevisionController {
           serverBaseMeta: pending.serverBaseMeta,
           serverBaseMetaKnown: pending.serverBaseMetaKnown,
           expectedMeta: pending.expectedMeta,
-          hadPersistedUid: pending.items?.[0]?.hadPersistedUid,
+          hadPersistedUid: pending.items?.[0]?.hadPersistedUid ?? pending.identity?.hadPersistedUid,
           previousItem: pending.items?.[0],
           localPreMeta: pending.localPreMeta,
         });
@@ -796,7 +818,7 @@ export class RevisionController {
       }
       for (const { item, msg, liveIndex } of resolved) {
         msg.mes = item.after;
-        if (Array.isArray(msg.swipes)) msg.swipes[item.swipeId] = item.after;
+        if (Array.isArray(msg.swipes) && !item.preserveSwipes) msg.swipes[item.swipeId] = item.after;
         if (item.messageUid) { msg.extra ??= {}; msg.extra[KEY] ??= {}; msg.extra[KEY].id = item.messageUid; }
         safeUpdateMessageBlock(liveC, liveIndex, msg);
       }
@@ -851,9 +873,11 @@ export class RevisionController {
           this.runtimeRounds.clear();
         } else if (pending.round) {
           const found = this._resolvePendingTarget(liveC, { messageUid: pending.round.messageUid, messageId: pending.round.messageId, hadPersistedUid: Boolean(pending.round.messageUid), role: pending.round.role ?? null, swipeMode: pending.round.swipeMode ?? null, swipeId: pending.round.swipeId, versionKey: pending.round.versionKey });
-          if (found && found.message.mes === pending.text && swipeId(found.message) === pending.round.swipeId) {
+          if (pending.mode === 'review-status') {
+            if (!found || found.message.mes !== pending.before || swipeId(found.message) !== pending.round.swipeId) clean = false;
+          } else if (found && found.message.mes === pending.text && swipeId(found.message) === pending.round.swipeId) {
             found.message.mes = pending.before;
-            if (Array.isArray(found.message.swipes)) found.message.swipes[pending.round.swipeId] = pending.before;
+            if (Array.isArray(found.message.swipes) && !isAmbiguousSwipeBaseline(pending.round.swipeBaseline)) found.message.swipes[pending.round.swipeId] = pending.before;
             safeUpdateMessageBlock(liveC, found.index, found.message);
           } else if (!found || found.message.mes !== pending.before) {
             clean = false;
@@ -870,6 +894,7 @@ export class RevisionController {
           throw new Error('回滚时部分内容无法确认恢复，已保持冲突保护，请核对后选择以服务器为准。');
         }
         const metaAfter = liveC.chatMetadata?.[KEY] ?? null;
+        liveC.persistMetadata?.();
         if (pending.serverBaseMetaKnown) this.updateServerBaseline(liveC, pending.serverBaseMeta);
         else this.serverBaseline = { chatKey: startKey, meta: clone(metaAfter), known: false };
         this.pendingSave = null;
@@ -1008,11 +1033,7 @@ export class RevisionController {
     this.assertIdle();
     this.target(round);
     if (!this.editable(round)) throw new Error('这轮结果已过期，请重新检测。');
-    const c = this.context();
-    const baseline = this.ensureServerBaseline(c);
-    const serverBaseMeta = clone(baseline.meta);
-    const serverBaseMetaKnown = Boolean(baseline.known);
-    const localPreMeta = clone(c.chatMetadata?.[KEY] ?? null);
+    let serverBaseMeta = null, serverBaseMetaKnown = false, localPreMeta = null, hadPersistedUid = false;
     const expectedPrevKey = textKey(round.expected);
     const previous = {
       reviewed: round.reviewed,
@@ -1030,6 +1051,11 @@ export class RevisionController {
         const nowC = this.context();
         this.target(round);
         if (!this.editable(round)) throw new Error('这轮结果已过期，请重新检测。');
+        const baseline = this.ensureServerBaseline(nowC);
+        serverBaseMeta = clone(baseline.meta);
+        serverBaseMetaKnown = Boolean(baseline.known);
+        localPreMeta = clone(nowC.chatMetadata?.[KEY] ?? null);
+        hadPersistedUid = this.isUidPersisted(nowC, round.messageUid);
         const settings = this.settings();
         round.reviewed = true;
         round.groups.forEach(g => { g.selected = false; });
@@ -1050,7 +1076,7 @@ export class RevisionController {
           serverBaseMeta,
           serverBaseMetaKnown,
           expectedMeta,
-          hadPersistedUid: this.isUidPersisted(nowC, round.messageUid),
+          hadPersistedUid,
         });
         this.updateServerBaseline(nowC, nowC.chatMetadata?.[KEY] ?? null, [round.messageUid]);
       }, round.chatKey);
@@ -1075,7 +1101,7 @@ export class RevisionController {
       if (marked && (!saveStarted || (error instanceof SaveConflictError && error.status === 'old'))) {
         const clean = restore();
         if (!clean) {
-          this.pendingSave = { kind: 'single', mode: 'review-status', chatKey: round.chatKey, round, text: round.expected, before: round.expected, status: 'diverged', localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, restore };
+          this.pendingSave = { kind: 'single', mode: 'review-status', chatKey: round.chatKey, round, text: round.expected, before: round.expected, status: 'diverged', hadPersistedUid, localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, restore };
           this.savePendingState();
         }
       } else if (marked) {
@@ -1087,6 +1113,7 @@ export class RevisionController {
           text: round.expected,
           before: round.expected,
           status: error instanceof SaveConflictError && error.status === 'diverged' ? 'diverged' : 'unconfirmed',
+          hadPersistedUid,
           localPreMeta,
           serverBaseMeta,
           serverBaseMetaKnown,
@@ -1107,10 +1134,6 @@ export class RevisionController {
     const allowEmpty = undo || (round?.expected === '' && Boolean(round?.undo));
     this.target(round, round?.expected, { allowEmpty });
     if (undo ? !this.canUndoRound(round) : !this.editable(round)) throw new Error('这轮结果已过期，请重新检测后再应用。');
-    const c = this.context();
-    const baseline = this.ensureServerBaseline(c);
-    const serverBaseMeta = clone(baseline.meta);
-    const serverBaseMetaKnown = Boolean(baseline.known);
     const m0 = this.target(round, round.expected, { allowEmpty }), before = m0.mes, originalRound = clone(round), copy = clone(round);
     if (isEditingInDom(round.messageId)) throw new Error('这条消息正在酒馆正文中编辑，请先完成或取消编辑。');
     const settings = this.settings();
@@ -1167,7 +1190,6 @@ export class RevisionController {
     if (!changed) return 0;
 
     const expectedPrevKey = textKey(before);
-    const hadPersistedUid = this.isUidPersisted(c, round.messageUid);
     this.busy = true;
     this.onChange({ type: 'busy' });
     try {
@@ -1175,6 +1197,10 @@ export class RevisionController {
         if (signal?.aborted) throw new DetectionCancelledError();
         if (typeof beforeWrite === 'function') await beforeWrite();
         const liveC = this.context();
+        const baseline = this.ensureServerBaseline(liveC);
+        const serverBaseMeta = clone(baseline.meta);
+        const serverBaseMetaKnown = Boolean(baseline.known);
+        const hadPersistedUid = this.isUidPersisted(liveC, round.messageUid);
         const m = this.target(round, before, { allowEmpty });
         if (automatic && messageRole(m) !== 'assistant') {
           throw new Error('自动应用仅允许修改 AI 回复。');
@@ -1186,7 +1212,6 @@ export class RevisionController {
         if (isEditingInDom(round.messageId)) throw new Error('这条消息正在酒馆正文中编辑，请先完成或取消编辑。');
 
         const sid = round.swipeId;
-        if (swipeBaseline(m, sid) === 'ambiguous') throw new Error('无法确定要写入哪条候选回复，请在酒馆选定当前回复。');
         const fieldSnap = snapshotMessageFields(m, sid);
         const localPreMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
         const hadTainted = Boolean(liveC.chatMetadata && Object.hasOwn(liveC.chatMetadata, 'tainted'));
@@ -1218,11 +1243,11 @@ export class RevisionController {
         try {
           wroteBody = true;
           m.mes = copy.expected;
-          if (Array.isArray(m.swipes)) m.swipes[sid] = m.mes;
+          if (Array.isArray(m.swipes) && !item.preserveSwipes) m.swipes[sid] = m.mes;
           if (m.extra) delete m.extra.token_count;
           if (m.swipe_info?.[sid]?.extra) delete m.swipe_info[sid].extra.token_count;
           liveC.chatMetadata.tainted = true;
-          copy.swipeBaseline = null;
+          copy.swipeBaseline = item.preserveSwipes ? swipeBaseline(m, sid) : null;
           Object.assign(round, copy);
           this.syncRound(round, { touched: true, mode: 'commit', expectedPrevKey });
           expectedMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
@@ -1232,7 +1257,7 @@ export class RevisionController {
           const assertStable = () => {
             if (chatKey(this.context()) !== round.chatKey) throw new Error('保存期间聊天已切换，请重新检测。');
             const nowM = this.target(round, copy.expected, { allowEmpty: true });
-            if (nowM !== m || m.mes !== copy.expected || !hasStrictSwipe(m, sid, copy.expected) || JSON.stringify(this.context().chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
+            if (nowM !== m || m.mes !== copy.expected || !matchesAfterSwipe(m, sid, copy.expected, item, copy) || JSON.stringify(this.context().chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
               throw new Error('保存期间正文发生变化，请重新检测。');
             }
           };
@@ -1350,7 +1375,6 @@ export class RevisionController {
           if (sid !== p.swipeId || messageVersionKey(m, sid) !== p.versionKey || m.mes !== p.before || !matchesSwipe(m, p.swipeBaseline)) {
             throw new Error(`${messageId}# 正文或回复版本已变化，整批未写入，请重新检测。`);
           }
-          if (swipeBaseline(m, sid) === 'ambiguous') throw new Error(`${messageId}# 无法确定要写入哪条候选回复，请在酒馆选定当前回复。`);
           if (isEditingInDom(messageId)) {
             throw new Error(`${messageId}# 正在酒馆正文中编辑，请先完成或取消编辑。`);
           }
@@ -1402,7 +1426,7 @@ export class RevisionController {
             const m = item.liveMessage;
             const sid = item.swipeId;
             m.mes = item.after;
-            if (Array.isArray(m.swipes)) m.swipes[sid] = m.mes;
+            if (Array.isArray(m.swipes) && !item.preserveSwipes) m.swipes[sid] = m.mes;
             m.extra ??= {};
             m.extra[KEY] ??= {};
             m.extra[KEY].id = item.messageUid;
@@ -1436,7 +1460,7 @@ export class RevisionController {
               if (!entry) throw new Error(`${item.floorLabel} 保存期间已不存在，整批已中止。`);
               const nowM = entry.message;
               const nowSid = swipeId(nowM);
-              if (nowM !== item.liveMessage || messageRole(nowM) !== item.role || detectSwipeMode(nowM) !== item.swipeMode || nowSid !== item.swipeId || nowM.mes !== item.after || messageVersionKey(nowM, nowSid) !== item.versionKey || !hasStrictSwipe(nowM, nowSid, item.after)) {
+              if (nowM !== item.liveMessage || messageRole(nowM) !== item.role || detectSwipeMode(nowM) !== item.swipeMode || nowSid !== item.swipeId || nowM.mes !== item.after || messageVersionKey(nowM, nowSid) !== item.versionKey || !matchesAfterSwipe(nowM, nowSid, item.after, item)) {
                 throw new Error(`${item.floorLabel} 保存期间正文发生变化，整批已中止。`);
               }
             }
@@ -1834,7 +1858,7 @@ export async function verifyChatSave(c, round, text, before, requireRecord = fal
   }
 
   // mode === 'body'
-  if (m.mes === text && hasStrictSwipe(m, sid, text)) {
+  if (m.mes === text && matchesAfterSwipe(m, sid, text, options.previousItem, round)) {
     if (recordMatches) return { metadata, messages };
     throw new SaveConflictError('diverged', '服务器已保存新正文，但历史记录不一致或缺失。');
   }
@@ -1870,7 +1894,7 @@ export async function verifyBatchChatSave(c, plan, expectedMeta, { serverBaseMet
     if (sid !== item.swipeId || messageVersionKey(m, sid) !== item.versionKey) {
       throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器回复版本已变化。`);
     }
-    const isAfter = loc.state === 'found' && m.mes === item.after && hasStrictSwipe(m, sid, item.after);
+    const isAfter = loc.state === 'found' && m.mes === item.after && matchesAfterSwipe(m, sid, item.after, item);
     const isBefore = m.mes === item.before && matchesPreviousSwipe(m, item);
     if (!isAfter) allAfter = false;
     if (!isBefore) allBefore = false;

@@ -1,6 +1,7 @@
 // Settings view, detection scope modal, history records view, and their event handlers.
-import { escapeHTML as esc, normalizeScope } from './engine.js';
+import { escapeHTML as esc, normalizeScope, scopeKey } from './engine.js';
 import { clone, chatKey } from './controller.js';
+import { discardEdits } from './ui-drafts.js';
 import { renderSettingsView, executionDescription } from './settings-view.js';
 import { button, glyph, icon, renderChangeLog } from './ui-primitives.js';
 
@@ -35,10 +36,24 @@ export function renderScopeModal(ui) {
 
 export function saveScope(ui) {
   const d = ui.scopeDraft;
+  const prevScope = scopeKey(normalizeScope(ui.c.settings()));
   // Validate even disabled drafts, but retain names while their switch is off.
   const checked = normalizeScope({ ...d, extractEnabled: true, excludeEnabled: true });
   Object.assign(ui.c.settings(), { extractTags: checked.extractTags, excludeRules: clone(d.excludeRules), extractEnabled: d.extractEnabled, excludeEnabled: d.excludeEnabled });
-  ui.c.saveSettings(); ui.edit = null;
+  ui.c.saveSettings();
+  if (scopeKey(normalizeScope(ui.c.settings())) !== prevScope) {
+    if (typeof ui.clearAllInvalidatedEdits === 'function') ui.clearAllInvalidatedEdits();
+    else {
+      ui.edit = null;
+      const round = ui.panelRound?.();
+      discardEdits(round?.groups);
+      if (ui.batchSession) {
+        ui.batchSession.edit = null;
+        for (const section of ui.batchSession.scan?.sections ?? []) discardEdits(section.groups);
+      }
+      ui.viewport?.();
+    }
+  }
   ui.scopeModal.close(); ui.render(); ui.say('已保存，重新检测后生效。');
 }
 
@@ -126,10 +141,6 @@ export function handleSettingsHistoryChange(ui, el) {
   if (el.dataset.scopeToggle) { ui.scopeDraft[el.dataset.scopeToggle] = el.checked; return true; }
   if (el.id === 'tr-launcher-enabled') { ui.c.settings().showLauncher = el.checked; ui.badge(); ui.c.saveSettings(); ui.render(); return true; }
   if (el.id === 'tr-plugin-enabled') {
-    if (!el.checked && ui.confirmLeaveReview && !ui.confirmLeaveReview('停用插件')) {
-      el.checked = true;
-      return true;
-    }
     ui.c.settings().enabled = el.checked;
     ui.c.detectionSequence++;
     if (!el.checked) { ui.autoDetection?.cancel(); ui.handlePluginDisabled?.(); }

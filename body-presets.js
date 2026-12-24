@@ -189,9 +189,10 @@ export function prunePresetCharacterOverrides(settings, presetId = settings?.act
   ensureBodyPresets(settings);
   const ov = settings.characterBodyOverridesByPreset?.[presetId];
   if (!ov || typeof ov !== 'object') return;
-  if (presetId !== settings.activeBodyPresetId) return;
-  const ruleIds = new Set((settings.rules ?? []).map(r => r.id));
-  const groupIds = new Set((settings.ruleGroups ?? []).map(g => g.id));
+  const preset = presetId === settings.activeBodyPresetId ? settings : settings.inactiveBodyPresets.find(p => p.id === presetId);
+  if (!preset) return;
+  const ruleIds = new Set((preset.rules ?? []).map(r => r.id));
+  const groupIds = new Set((preset.ruleGroups ?? []).map(g => g.id));
   if (ov.rules && typeof ov.rules === 'object') {
     for (const id of Object.keys(ov.rules)) {
       if (!ruleIds.has(id)) delete ov.rules[id];
@@ -202,4 +203,28 @@ export function prunePresetCharacterOverrides(settings, presetId = settings?.act
       if (id !== '' && !groupIds.has(id)) delete ov.groups[id];
     }
   }
+}
+
+export function findBodyPreset(settings, name) {
+  const key = String(name ?? '').trim().toLocaleLowerCase();
+  return listBodyPresets(settings).find(p => p.name.toLocaleLowerCase() === key);
+}
+
+// The preview determines the only preset the user consented to replace.
+export function installBodyPreset(settings, rawName, result, replaceId = null) {
+  const name = normalizeName(rawName);
+  const match = findBodyPreset(settings, name);
+  if ((match?.id ?? null) !== replaceId) throw new Error('同名预设已变化，请重新核对导入目标。');
+  const id = match?.id ?? createBodyPreset(settings, name);
+  const target = id === settings.activeBodyPresetId ? settings : settings.inactiveBodyPresets.find(p => p.id === id);
+  if (id === settings.activeBodyPresetId) settings.activeBodyPresetName = name;
+  else target.name = name;
+  Object.assign(target, {
+    rules: clone(Array.isArray(result?.rules) ? result.rules : []),
+    ruleGroups: clone(Array.isArray(result?.groups) ? result.groups : []),
+    ruleExecution: result?.ruleExecution === 'auto' ? 'auto' : 'review',
+    ungroupedEnabled: result?.ungroupedEnabled !== false,
+  });
+  prunePresetCharacterOverrides(settings, id);
+  return id;
 }

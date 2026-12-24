@@ -1,7 +1,7 @@
 // Rules & character-rules screens, rule/group/import modals, and their event handlers.
 import { escapeHTML as esc, inlineHTML, validateRule, newId } from './engine.js';
-import { clone } from './controller.js';
-import { createRuleDraft, simpleRule } from './rule-editor.js';
+import { clone, rulesKey } from './controller.js';
+import { createRuleDraft, simpleRule, isLegacyRule } from './rule-editor.js';
 import { renderRulesView, renderRulesList } from './rules-view.js';
 import { renderRuleForm } from './rule-form.js';
 import { scanPrepared } from './scanner.js';
@@ -9,10 +9,11 @@ import { stringifyRuleSet, parseRuleSet, applyRuleSet, MAX_RULE_SET_BYTES } from
 import { normalizeRuleGroups } from './rule-groups.js';
 import { setCharacterBodyGroupOverride, setCharacterBodyRuleOverride, resetCharacterBodyRules } from './character-scan.js';
 import {
-  ensureBodyPresets, switchBodyPreset, createBodyPreset, duplicateBodyPreset,
+  ensureBodyPresets, findBodyPreset, installBodyPreset, switchBodyPreset, createBodyPreset, duplicateBodyPreset,
   renameBodyPreset, deleteBodyPreset, prunePresetCharacterOverrides,
 } from './body-presets.js';
 import { button } from './ui-primitives.js';
+import { discardEdits } from './ui-drafts.js';
 
 export function activeRuleScope(ui) {
   return ui.screen === 'character-rules' ? 'character' : 'body';
@@ -100,11 +101,13 @@ export function exportRules(ui) {
   const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `${store.exportPrefix}-${new Date().toISOString().slice(0, 10)}.json`;
+  link.download = payload.activeBodyPresetName
+    ? `${payload.activeBodyPresetName.replace(/[\\/:*?"<>|]/g, '_')}.json`
+    : `${store.exportPrefix}-${new Date().toISOString().slice(0, 10)}.json`;
   document.body.append(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
   ui.say(`已导出 ${store.rules.length} 条规则。文件不包含聊天、记录或其他设置。`);
 }
 
@@ -119,23 +122,85 @@ export function exportRawRules(ui) {
 }
 
 export async function openRuleImport(ui, file) {
-  if (file.size > MAX_RULE_SET_BYTES) throw new Error('JSON 文件超过 25 MB，无法导入。');
   const storeBefore = ruleStore(ui);
   const lockedScope = storeBefore.scope;
+  const lockedScreen = ui.screen;
   const lockedPresetId = ui.c.settings().activeBodyPresetId ?? null;
-  const imported = parseRuleSet(await file.text());
+  const intent = lockedScope === 'body' && ui.capabilities?.bodyPresets ? (ui.importIntent ?? 'preset') : 'rules';
+  ui.importIntent = null;
+  let imported;
+  try {
+    if (file.size > MAX_RULE_SET_BYTES) throw new Error('文件超过 25 MB，请选择较小的规则文件。');
+    imported = parseRuleSet(await file.text());
+  } catch (error) {
+    if (!ui.dialog.open || ui.screen !== lockedScreen || activeRuleScope(ui) !== lockedScope || lockedPresetId !== (ui.c.settings().activeBodyPresetId ?? null)) throw error;
+    const modal = ui.importModal;
+    const reason = error.message || '无法读取文件。';
+    const message = reason.startsWith('JSON 格式无效') ? '文件格式有误，请重新导出后再试。'
+      : reason.startsWith('这不是') ? '请选择由「词句修订」导出的规则文件。'
+      : reason;
+    const retry = intent === 'preset' ? 'import-preset' : 'import-rules';
+    ui.ruleImport = ui.ruleImportMeta = null;
+    modal.querySelector('h3').textContent = intent === 'preset' ? '预设未导入' : '规则未导入';
+    modal.querySelector('.tr-modal-body').innerHTML = `<p class="tr-decision-note" role="alert">${esc(message)}</p>
+      <details class="tr-decision-details"><summary>查看文件详情</summary><p>${esc(file.name)}</p>${message === reason ? '' : '<p>' + esc(reason) + '</p>'}</details>
+      <div class="tr-decision-actions">${button('取消', 'data-action="cancel-import"')}${button('重新选文件', `class="tr-primary" data-action="${retry}"`)}</div>`;
+    if (!modal.open) modal.showModal();
+    return;
+  }
+  if (!ui.dialog.open) return;
+  if (ui.screen !== lockedScreen || activeRuleScope(ui) !== lockedScope || lockedPresetId !== (ui.c.settings().activeBodyPresetId ?? null)) throw new Error('已切换预设或规则页面，请重新选择文件。');
   const store = ruleStore(ui, lockedScope);
   ui.ruleScope = lockedScope;
-  ui.ruleImportMeta = { scope: lockedScope, presetId: lockedPresetId };
+  ui.ruleImportMeta = { scope: lockedScope, presetId: lockedPresetId, intent };
   ui.ruleImport = imported;
-  const mode = store.showExecution ? (imported.ruleExecution === 'auto' ? '自动应用' : '人工审查') : '人工审查';
-  const examples = imported.rules.slice(0, 5).map(rule => `<li>${esc(rule.name || rule.find)}</li>`).join('');
-  const migration = imported.priorityMigration.length > 1 ? `<div class="tr-save-pending">旧规则中的 ${imported.priorityMigration.join('、')} 等数字优先级会归为“高”，不同旧数字之间的顺序可能变化。受影响规则：${imported.priorityMigrationRules.slice(0, 5).map(rule => esc(rule.find)).join('、')}${imported.priorityMigrationRules.length > 5 ? `等 ${imported.priorityMigrationRules.length} 条` : ''}。导入后可逐条调整。</div>` : '';
-  const scopeHint = store.showExecution
-    ? '追加：保留现有规则、分组开关和当前处理方式，同名分组会合并，跳过重复规则。<br>替换全部：清除现有规则和分组，并采用文件中的处理方式。'
-    : '追加：保留现有角色规则与分组，同名分组会合并，跳过重复规则。<br>替换全部：清除现有角色规则和分组（不影响正文规则）。所有导入规则统一采用人工审查。';
-  ui.importModal.querySelector('.tr-modal-body').innerHTML = `<p><strong>${esc(file.name)}</strong></p><p>共 ${imported.rules.length} 条规则、${imported.groups.length} 个分组 · 处理方式：${mode}</p>${migration}${examples ? `<ul class="tr-import-list">${examples}</ul>${imported.rules.length > 5 ? `<p class="tr-meta">另有 ${imported.rules.length - 5} 条规则未在这里展开。</p>` : ''}` : '<p class="tr-meta">这是一个空规则集。</p>'}<p class="tr-meta">${scopeHint}</p><div class="tr-form-actions"><button type="button" data-action="cancel-import">取消</button><button type="button" data-action="import-append" ${imported.rules.length || imported.groups.length ? '' : 'disabled'}>追加</button><button type="button" class="tr-primary" data-action="import-replace">替换全部</button></div>`;
+  const preset = intent === 'preset';
+  const name = (imported.presetName || file.name.replace(/\.json$/i, '').trim()).slice(0, 40);
+  const samples = imported.rules.slice(0, 5).map(rule => `<li>${esc(rule.name || rule.find)}</li>`).join('');
+  const migration = imported.priorityMigration.length > 1
+    ? `<p class="tr-decision-note">旧优先级 ${imported.priorityMigration.join('、')} 将合并为「高」，部分规则的执行顺序可能改变。</p>` : '';
+  const handling = preset ? (imported.ruleExecution === 'auto' ? '默认自动应用' : '默认人工审查')
+    : store.showExecution ? '沿用当前设置' : '人工审查';
+  const preview = `<details class="tr-decision-details">
+    <summary>${imported.rules.length} 条规则 · ${imported.groups.length} 个分组 · ${handling}</summary>
+    <p>${esc(file.name)}</p>
+    ${samples ? `<ol class="tr-import-list">${samples}</ol>` : '<p>文件中没有规则。</p>'}
+    ${imported.rules.length > 5 ? `<p>还有 ${imported.rules.length - 5} 条规则</p>` : ''}
+  </details>`;
+  const append = button('追加规则', `data-action="import-append" ${intent === 'append' ? 'class="tr-primary"' : ''} ${imported.rules.length || imported.groups.length ? '' : 'disabled'}`);
+  const target = preset
+    ? `<label class="tr-import-target">预设名称<input id="tr-import-name" maxlength="40" value="${esc(name)}" autocomplete="off" aria-describedby="tr-import-info"></label>
+       <p class="tr-decision-note" id="tr-import-info" data-import-info aria-live="polite"></p>`
+    : `<p class="tr-decision-note">${store.showExecution ? '将规则加入「' + esc(ui.c.settings().activeBodyPresetName ?? '当前预设') + '」。' : '导入到角色规则。'}追加时合并同名分组，跳过重复规则。</p>`;
+  const actions = preset
+    ? button('改名另存', 'data-action="import-copy"') + button('新建并切换', 'class="tr-primary" data-action="import-replace"')
+    : append + (intent === 'append' ? '' : button('替换全部', 'class="tr-primary" data-action="import-replace"'));
+  const emptyAppendNote = intent === 'append' && !imported.rules.length && !imported.groups.length
+    ? '<p class="tr-decision-note tr-attention">文件中没有可追加的规则或分组。</p>' : '';
+  const actionsClass = !preset && intent !== 'append' ? 'tr-decision-actions tr-decision-actions-stacked' : 'tr-decision-actions';
+  ui.importModal.querySelector('h3').textContent = preset ? '导入新预设' : intent === 'append' ? '追加导入规则' : store.showExecution ? '导入规则' : '导入角色规则';
+  ui.importModal.querySelector('.tr-modal-body').innerHTML = `${target}${emptyAppendNote}${preview}${migration}
+    <div class="${actionsClass}">${button('取消', 'data-action="cancel-import"')}${actions}</div>`;
+  if (preset) updateImportTarget(ui);
   if (!ui.importModal.open) ui.importModal.showModal();
+}
+
+function updateImportTarget(ui) {
+  const modal = ui.importModal;
+  const name = modal.querySelector('#tr-import-name').value.trim();
+  const match = findBodyPreset(ui.c.settings(), name);
+  ui.ruleImportMeta.replaceId = match?.id ?? null;
+  const submit = modal.querySelector('[data-action="import-replace"]');
+  submit.disabled = !name || name.length > 40;
+  modal.querySelector('h3').textContent = match ? '已有同名预设' : '导入新预设';
+  submit.textContent = match ? '替换原预设' : '新建并切换';
+  modal.querySelector('[data-action="import-copy"]').hidden = !match;
+  modal.querySelector('.tr-decision-actions')?.classList.toggle('tr-decision-actions-stacked', Boolean(match));
+  const info = modal.querySelector('[data-import-info]');
+  info.classList.toggle('tr-attention', Boolean(match) || submit.disabled);
+  info.textContent = submit.disabled ? '请输入 1 至 40 字的预设名称。'
+    : match ? `将替换原有的 ${match.ruleCount} 条规则及分组。${match.active ? '' : '当前预设不变。'}`
+      : '导入后自动切换到新预设，原预设会保留。';
 }
 
 export function importRules(ui, mode) {
@@ -146,7 +211,39 @@ export function importRules(ui, mode) {
     throw new Error('读取文件期间规则预设已切换，请重新导入。');
   }
   const store = ruleStore(ui, meta?.scope ?? ui.ruleScope ?? activeRuleScope(ui));
+  if (meta?.intent === 'preset') {
+    if (mode !== 'replace') return;
+    ensureBodyPresets(settings);
+    const name = ui.importModal.querySelector('#tr-import-name').value.trim();
+    if (!name) throw new Error('预设名称不能为空。');
+    if (name.length > 40) throw new Error('预设名称最多 40 字。');
+    const replaceId = meta.replaceId ?? null;
+    const match = findBodyPreset(settings, name);
+    if ((match?.id ?? null) !== replaceId) throw new Error('同名预设已变化，请重新核对导入目标。');
+    const result = applyRuleSet(store.rules, ui.ruleImport, mode, store.groups, { forceReview: !store.showExecution });
+    const touchesActive = !replaceId || replaceId === settings.activeBodyPresetId;
+    if (touchesActive) {
+      if (!assertPresetSwitchAllowed(ui, replaceId ? '替换当前预设' : '导入新预设')) return;
+    } else {
+      ui.c.assertIdle?.();
+    }
+    const id = installBodyPreset(settings, name, result, replaceId);
+    ui.ruleImportMeta = null;
+    ui.importModal.close();
+    const message = `已${replaceId ? '替换' : '新建'}预设「${name}」，导入 ${result.added} 条规则${result.skipped ? '，跳过 ' + result.skipped + ' 条重复规则' : ''}。`;
+    if (id === settings.activeBodyPresetId) afterBodyPresetChanged(ui, message);
+    else { ui.c.saveSettings(); ui.render(); ui.say(message); }
+    return;
+  }
+  if (meta?.intent === 'append' && mode !== 'append') throw new Error('请使用追加导入。');
   const result = applyRuleSet(store.rules, ui.ruleImport, mode, store.groups, { forceReview: !store.showExecution });
+  const skipped = result.skipped ? `，跳过 ${result.skipped} 条重复规则` : '';
+  if (mode === 'append' && !result.added && result.groups.length === store.groups.length) {
+    ui.importModal.close();
+    ui.say(`没有新规则或分组${skipped}。`);
+    return;
+  }
+  if (store.scope === 'body' && !assertPresetSwitchAllowed(ui, '导入规则')) return;
   store.setRules(result.rules);
   store.setGroups(result.groups);
   if (mode === 'replace' && typeof result.ungroupedEnabled === 'boolean') {
@@ -154,14 +251,13 @@ export function importRules(ui, mode) {
   }
   if (store.showExecution && result.ruleExecution) settings.ruleExecution = result.ruleExecution;
   if (store.scope === 'body' && mode === 'replace') prunePresetCharacterOverrides(settings);
-  ui.c.saveSettings();
   ui.ruleId = null;
   ui.ruleImportMeta = null;
   ui.ruleDrafts.clear();
   ui.importModal.close();
-  ui.render();
-  const skipped = result.skipped ? `，跳过 ${result.skipped} 条重复规则` : '';
-  ui.say(`${mode === 'append' ? '已追加' : '已替换'} ${result.added} 条规则${skipped}。重新检测后生效。`);
+  const message = `${mode === 'append' ? '已追加' : '已替换'} ${result.added} 条规则${skipped}。重新检测后生效。`;
+  if (store.scope === 'body') afterBodyPresetChanged(ui, message);
+  else { ui.c.saveSettings(); ui.render(); ui.say(message); }
 }
 
 export function openRuleModal(ui, ruleId = 'new') {
@@ -249,25 +345,73 @@ export function handleRuleChoiceSummaryClick(ui, e) {
 }
 
 function afterBodyPresetChanged(ui, message) {
+  if (ui.ruleFilters) ui.ruleFilters.search = '';
   ui.ruleDeleteMode = false;
-  ui.ruleDeleteIds.clear();
-  ui.ruleDrafts.clear();
+  ui.ruleDeleteIds?.clear();
+  ui.ruleDrafts?.clear();
   ui.ruleId = null;
   ui.ruleOriginal = null;
-  ui.collapsedRuleGroups.clear();
+  ui.ruleImport = null;
+  ui.ruleImportMeta = null;
+  if (typeof ui.clearSingleEdits === 'function') {
+    ui.clearSingleEdits();
+  } else {
+    const round = ui.panelRound?.();
+    discardEdits(round?.groups);
+    discardEdits(round?.undo?.groups);
+    ui.edit = null;
+    ui.reviewSelection = null;
+  }
+  ui.collapsedRuleGroups?.clear();
+  ui.expandedBodyMirrorGroups?.clear();
   ui.previewId = (ui.previewId ?? 0) + 1;
-  if (ui.batchSession) ui.batchSession.snapshotDirty = true;
+  if (ui.batchSession) {
+    ui.batchSession.detection?.abort?.();
+    ui.batchSession.detection = null;
+    for (const section of ui.batchSession.scan?.sections ?? []) discardEdits(section.groups);
+    ui.batchSession.edit = null;
+    ui.batchSession.scan = null;
+    ui.batchSession.undoBatch = null;
+    ui.batchSession.progress = null;
+    ui.batchSession.phase = 'setup';
+    ui.batchSession.snapshotDirty = true;
+    ui.batchSession.collapsedSections?.clear?.();
+    ui.batchSession.epoch = (ui.batchSession.epoch ?? 0) + 1;
+  }
+  if ('batchSelectionMap' in ui) ui.batchSelectionMap = null;
   ui.c.saveSettings();
   ui.render();
   if (message) ui.say(message);
 }
 
+function clearInvalidatedReviewEdits(ui, prevRulesKey) {
+  if (rulesKey(ui.c.settings()) === prevRulesKey) return;
+  if (typeof ui.clearAllInvalidatedEdits === 'function') {
+    ui.clearAllInvalidatedEdits();
+    return;
+  }
+  for (const round of ui.c?.runtimeRounds?.values?.() ?? []) {
+    discardEdits(round?.groups);
+    discardEdits(round?.undo?.groups);
+  }
+  if (typeof ui.clearSingleEdits === 'function') ui.clearSingleEdits();
+  else {
+    const round = ui.panelRound?.();
+    discardEdits(round?.groups);
+    discardEdits(round?.undo?.groups);
+    ui.edit = null;
+    ui.reviewSelection = null;
+  }
+  if (ui.batchSession) {
+    ui.batchSession.edit = null;
+    for (const section of ui.batchSession.scan?.sections ?? []) discardEdits(section.groups);
+  }
+  ui.viewport?.();
+}
+
 function assertPresetSwitchAllowed(ui) {
   ui.c.assertIdle?.();
   if (ui.ruleModal?.open) throw new Error('请先完成或取消当前规则编辑。');
-  if (ui.hasUnappliedBatchEdits?.()) {
-    if (!globalThis.confirm('当前批量审查还有未应用的手工修改，切换预设后需重新检测，确定继续吗？')) return false;
-  }
   return true;
 }
 
@@ -275,8 +419,13 @@ export function openPresetModal(ui, mode) {
   const s = ui.c.settings();
   ensureBodyPresets(s);
   ui.presetModalMode = mode;
-  const title = mode === 'create' ? '新建预设' : mode === 'duplicate' ? '复制当前预设' : '重命名预设';
-  const defaultValue = mode === 'create' ? '新预设' : mode === 'duplicate' ? `${s.activeBodyPresetName} 副本` : s.activeBodyPresetName;
+  const title = mode === 'create' ? '新建预设' : mode === 'duplicate' ? '复制预设' : '重命名预设';
+  let defaultValue = mode === 'create' ? '新预设' : s.activeBodyPresetName;
+  if (mode === 'duplicate') {
+    const base = String(s.activeBodyPresetName ?? '').trim().slice(0, 32) || '预设';
+    let n = 1;
+    do { defaultValue = base + ' 副本' + (n === 1 ? '' : n); n++; } while (findBodyPreset(s, defaultValue));
+  }
   ui.presetModal.querySelector('h3').textContent = title;
   ui.presetModal.querySelector('.tr-modal-body').innerHTML = `<form id="tr-preset-form" class="tr-rule-editor" novalidate><label class="tr-field">预设名称<input id="tr-preset-name" required maxlength="40" value="${esc(defaultValue)}" autocomplete="off"></label><div class="tr-form-actions">${button('取消', 'data-action="cancel-preset"')}<button type="button" class="tr-primary" data-action="save-preset">确定</button></div></form>`;
   if (!ui.presetModal.open) ui.presetModal.showModal();
@@ -287,21 +436,25 @@ export function openPresetModal(ui, mode) {
 
 export async function handleRulesClick(ui, data, b) {
   if (data.action === 'switch-body-preset' && data.presetId) {
-    if (!assertPresetSwitchAllowed(ui)) return true;
     const s = ui.c.settings();
     ensureBodyPresets(s);
+    if (data.presetId === s.activeBodyPresetId) return true;
+    if (!s.inactiveBodyPresets.some(p => p.id === data.presetId)) throw new Error('目标预设不存在。');
+    if (!assertPresetSwitchAllowed(ui, '切换预设')) return true;
     if (switchBodyPreset(s, data.presetId)) {
       afterBodyPresetChanged(ui, `已切换到预设「${s.activeBodyPresetName}」。`);
     }
     return true;
   }
   if (data.action === 'create-body-preset') {
-    if (!assertPresetSwitchAllowed(ui)) return true;
+    ui.c.assertIdle?.();
+    if (ui.ruleModal?.open) throw new Error('请先完成或取消当前规则编辑。');
     openPresetModal(ui, 'create');
     return true;
   }
   if (data.action === 'duplicate-body-preset') {
-    if (!assertPresetSwitchAllowed(ui)) return true;
+    ui.c.assertIdle?.();
+    if (ui.ruleModal?.open) throw new Error('请先完成或取消当前规则编辑。');
     openPresetModal(ui, 'duplicate');
     return true;
   }
@@ -310,9 +463,11 @@ export async function handleRulesClick(ui, data, b) {
     return true;
   }
   if (data.action === 'delete-body-preset') {
-    if (!assertPresetSwitchAllowed(ui)) return true;
+    ui.c.assertIdle?.();
+    if (ui.ruleModal?.open) throw new Error('请先完成或取消当前规则编辑。');
     const s = ui.c.settings();
     ensureBodyPresets(s);
+    if (!s.inactiveBodyPresets.length) throw new Error('至少需要保留一个规则预设。');
     const delName = s.activeBodyPresetName;
     if (!globalThis.confirm(`确定删除当前预设「${delName}」及其角色覆盖吗？此操作无法撤销。`)) return true;
     deleteBodyPreset(s, s.activeBodyPresetId);
@@ -377,10 +532,14 @@ export async function handleRulesClick(ui, data, b) {
     case 'delete-group': {
       const store = ruleStore(ui), group = store.groups.find(item => item.id === data.groupId);
       if (!group || !globalThis.confirm(`删除分组“${group.name}”？组内规则会移到“未分组”。`)) return true;
+      const prevKey = store.scope === 'body' ? rulesKey(ui.c.settings()) : null;
       store.setRules(store.rules.map(rule => rule.groupId === group.id ? { ...rule, groupId: null } : rule));
       store.setGroups(store.groups.filter(item => item.id !== group.id));
       store.collapsed.delete(group.id);
-      if (store.scope === 'body') prunePresetCharacterOverrides(ui.c.settings());
+      if (store.scope === 'body') {
+        prunePresetCharacterOverrides(ui.c.settings());
+        clearInvalidatedReviewEdits(ui, prevKey);
+      }
       ui.c.saveSettings(); ui.render(); ui.say('分组已删除，组内规则已移到“未分组”。重新检测后生效。');
       return true;
     }
@@ -390,16 +549,34 @@ export async function handleRulesClick(ui, data, b) {
     case 'confirm-rule-delete': {
       if (!ui.ruleDeleteIds.size) return true;
       const store = ruleStore(ui), count = ui.ruleDeleteIds.size;
+      const prevKey = store.scope === 'body' ? rulesKey(ui.c.settings()) : null;
       store.setRules(store.rules.filter(rule => !ui.ruleDeleteIds.has(rule.id)));
       ui.ruleDeleteIds.forEach(id => ui.ruleDrafts.delete(id));
       ui.ruleDeleteMode = false; ui.ruleDeleteIds.clear();
-      if (store.scope === 'body') prunePresetCharacterOverrides(ui.c.settings());
+      if (store.scope === 'body') {
+        prunePresetCharacterOverrides(ui.c.settings());
+        clearInvalidatedReviewEdits(ui, prevKey);
+      }
       ui.c.saveSettings(); ui.render(); ui.say(`已删除 ${count} 条规则，重新检测后生效。`);
       return true;
     }
     case 'export-rules': exportRules(ui); return true;
     case 'export-rules-raw': exportRawRules(ui); return true;
-    case 'import-rules': ui.dialog.querySelector('#tr-rule-import-file')?.click(); return true;
+    case 'import-preset':
+    case 'import-rules':
+      if (ui.importModal.open) ui.importModal.close();
+      ui.importIntent = data.action === 'import-preset' ? 'preset' : 'append';
+      ui.dialog.querySelector('#tr-rule-import-file')?.click();
+      return true;
+    case 'import-copy': {
+      const input = ui.importModal.querySelector('#tr-import-name');
+      const base = input.value.trim().slice(0, 32);
+      let n = 1;
+      do { input.value = base + ' 副本' + (n === 1 ? '' : n); n++; } while (findBodyPreset(ui.c.settings(), input.value));
+      updateImportTarget(ui);
+      input.focus(); input.select();
+      return true;
+    }
     case 'import-append': importRules(ui, 'append'); return true;
     case 'import-replace': importRules(ui, 'replace'); return true;
     case 'preview-rule': await previewRule(ui); return true;
@@ -415,8 +592,12 @@ export async function handleRulesClick(ui, data, b) {
       const store = ruleStore(ui, ui.ruleScope ?? activeRuleScope(ui));
       const rule = store.rules.find(r => r.id === ui.ruleId);
       if (!rule || !globalThis.confirm('确定删除这条规则吗？此操作无法撤销。')) return true;
+      const prevKey = store.scope === 'body' ? rulesKey(ui.c.settings()) : null;
       store.setRules(store.rules.filter(r => r.id !== rule.id));
-      if (store.scope === 'body') prunePresetCharacterOverrides(ui.c.settings());
+      if (store.scope === 'body') {
+        prunePresetCharacterOverrides(ui.c.settings());
+        clearInvalidatedReviewEdits(ui, prevKey);
+      }
       ui.c.saveSettings(); ui.ruleDrafts.delete(rule.id); ui.ruleId = null; ui.ruleOriginal = null;
       ui.ruleModal.close(); ui.render(); ui.say('已删除此规则，重新检测后生效。');
       return true;
@@ -426,6 +607,7 @@ export async function handleRulesClick(ui, data, b) {
 }
 
 export function handleRulesInput(ui, el, event) {
+  if (el.id === 'tr-import-name') { updateImportTarget(ui); return true; }
   if (el.dataset.ruleFilter) {
     if (event?.type === 'input' && event.isComposing) return true;
     const key = el.dataset.ruleFilter;
@@ -455,7 +637,7 @@ export async function handleRulesChange(ui, el, event) {
     if (file) await openRuleImport(ui, file);
     return true;
   }
-  if (el.dataset.ruleField || el.dataset.ruleFilter) {
+  if (el.id === 'tr-import-name' || el.dataset.ruleField || el.dataset.ruleFilter) {
     handleRulesInput(ui, el, event);
     return true;
   }
@@ -479,7 +661,9 @@ export async function handleRulesChange(ui, el, event) {
   }
   if (el.hasAttribute('data-ungrouped-enabled')) {
     const store = ruleStore(ui);
+    const prevKey = store.scope === 'body' ? rulesKey(ui.c.settings()) : null;
     store.setUngroupedEnabled(el.checked);
+    if (store.scope === 'body') clearInvalidatedReviewEdits(ui, prevKey);
     ui.c.saveSettings(); ui.render();
     ui.dialog.querySelector('[data-ungrouped-enabled]')?.focus({ preventScroll: true });
     return true;
@@ -492,7 +676,9 @@ export async function handleRulesChange(ui, el, event) {
   }
   if (el.dataset.ruleEnabled) {
     const store = ruleStore(ui);
+    const prevKey = store.scope === 'body' ? rulesKey(ui.c.settings()) : null;
     store.rules.find(r => r.id === el.dataset.ruleEnabled).enabled = el.checked;
+    if (store.scope === 'body') clearInvalidatedReviewEdits(ui, prevKey);
     ui.c.saveSettings(); ui.render();
     ui.dialog.querySelector(`[data-rule-enabled="${CSS.escape(el.dataset.ruleEnabled)}"]`)?.focus({ preventScroll: true });
     return true;
@@ -501,7 +687,9 @@ export async function handleRulesChange(ui, el, event) {
     const store = ruleStore(ui);
     const group = store.groups.find(item => item.id === el.dataset.groupEnabled);
     if (!group) throw new Error('分组已不存在，请重新打开规则页。');
+    const prevKey = store.scope === 'body' ? rulesKey(ui.c.settings()) : null;
     group.enabled = el.checked;
+    if (store.scope === 'body') clearInvalidatedReviewEdits(ui, prevKey);
     ui.c.saveSettings(); ui.render();
     ui.dialog.querySelector(`[data-group-enabled="${CSS.escape(group.id)}"]`)?.focus({ preventScroll: true });
     return true;
@@ -515,14 +703,16 @@ export function handleRulesSubmit(ui, form) {
     const rawName = ui.presetModal?.querySelector?.('#tr-preset-name')?.value ?? '';
     const s = ui.c.settings();
     ensureBodyPresets(s);
-    if (mode === 'create') {
-      createBodyPreset(s, rawName);
+    if (mode === 'create' || mode === 'duplicate') {
+      const name = String(rawName).trim();
+      if (!name) throw new Error('预设名称不能为空。');
+      if (name.length > 40) throw new Error('预设名称最多 40 字。');
+      if (findBodyPreset(s, name)) throw new Error(`已存在名为「${name}」的预设。`);
+      if (!assertPresetSwitchAllowed(ui, mode === 'create' ? '新建预设' : '复制预设')) return true;
+      if (mode === 'create') createBodyPreset(s, name);
+      else duplicateBodyPreset(s, name);
       ui.presetModal.close();
-      afterBodyPresetChanged(ui, `已创建并切换到预设「${s.activeBodyPresetName}」。`);
-    } else if (mode === 'duplicate') {
-      duplicateBodyPreset(s, rawName);
-      ui.presetModal.close();
-      afterBodyPresetChanged(ui, `已复制并切换到预设「${s.activeBodyPresetName}」。`);
+      afterBodyPresetChanged(ui, `已${mode === 'create' ? '创建' : '复制'}并切换到预设「${s.activeBodyPresetName}」。`);
     } else if (mode === 'rename') {
       renameBodyPreset(s, s.activeBodyPresetId, rawName);
       ui.presetModal.close();
@@ -537,9 +727,11 @@ export function handleRulesSubmit(ui, form) {
     const name = ui.groupModal.querySelector('#tr-group-name')?.value.trim();
     const execution = store.showExecution ? (ui.groupModal.querySelector('#tr-group-execution')?.value ?? 'inherit') : 'review';
     const current = store.groups.find(item => item.id === ui.groupId);
+    const prevKey = store.scope === 'body' ? rulesKey(ui.c.settings()) : null;
     const updated = current ? store.groups.map(item => item.id === current.id ? { ...item, name, execution } : item)
       : [...store.groups, { id: newId(), name, enabled: true, execution }];
     store.setGroups(normalizeRuleGroups(updated));
+    if (store.scope === 'body') clearInvalidatedReviewEdits(ui, prevKey);
     ui.c.saveSettings(); ui.groupModal.close(); ui.render(); ui.say('分组已保存，重新检测后生效。');
     return true;
   }
@@ -549,10 +741,16 @@ export function handleRulesSubmit(ui, form) {
   const rule = draftRule(ui);
   if (rule.groupId && !store.groups.some(group => group.id === rule.groupId)) throw new Error('所属分组已不存在，请重新选择。');
   const rules = store.rules;
-  const signature = r => { const { id, enabled, name, ...content } = validateRule(r); return JSON.stringify(content); };
-  if (rules.some(r => r.id !== rule.id && signature(r) === signature(rule))) throw new Error('已经有完全相同的规则。');
+  const signature = r => {
+    try { const { id, enabled, name, ...content } = validateRule(r); return JSON.stringify(content); }
+    catch { return null; }
+  };
+  const nextSig = signature(rule);
+  if (nextSig !== null && rules.some(r => r.id !== rule.id && !isLegacyRule(r) && signature(r) === nextSig)) throw new Error('已经有完全相同的规则。');
+  const prevKey = store.scope === 'body' ? rulesKey(ui.c.settings()) : null;
   if (old) rules.splice(rules.indexOf(old), 1, rule);
   else { if (rules.length >= 200) throw new Error('最多保存 200 条规则。'); rules.push(rule); }
+  if (store.scope === 'body') clearInvalidatedReviewEdits(ui, prevKey);
   const inModal = ui.ruleModal.open;
   ui.c.saveSettings(); ui.ruleDrafts.delete(ui.ruleId); ui.ruleId = null; ui.ruleOriginal = null; ui.screen = store.screen;
   if (inModal) ui.ruleModal.close();

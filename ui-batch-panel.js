@@ -1,7 +1,7 @@
 // Batch past-floor review panel state, rendering, inline editing, and event handlers.
 import { inlineHTML, proposal, ready, hasUnappliedManualEdits } from './engine.js';
 import { changedInput, stageEdit, discardEdits } from './ui-drafts.js';
-import { clone, isDetectionCancelled } from './controller.js';
+import { clone, isDetectionCancelled, isAmbiguousSwipeBaseline } from './controller.js';
 import {
   inspectBatchFloors, createInitialBatchSelection, reconcileBatchSelection, rememberSelectionRefs,
   applyBatchPreset, applyBatchRecent, applyBatchRange, toggleBatchAll, batchAllCheckState,
@@ -336,7 +336,7 @@ export function finalizeBatchCommit(ui, result) {
     for (const item of plan.items ?? []) {
       const section = scan.sections.find(s => s.id === item.sectionId);
       if (!section) continue;
-      section.swipeBaseline = null;
+      if (!isAmbiguousSwipeBaseline(section.swipeBaseline)) section.swipeBaseline = null;
       section.round.expected = item.after;
       section.round.groups = clone(item.previousGroups);
       discardEdits(section.round.groups);
@@ -354,7 +354,7 @@ export function finalizeBatchCommit(ui, result) {
     for (const item of plan.items ?? []) {
       const section = scan.sections.find(s => s.id === item.sectionId);
       if (!section) continue;
-      section.swipeBaseline = null;
+      if (!isAmbiguousSwipeBaseline(section.swipeBaseline)) section.swipeBaseline = null;
       if (item.messageUid) {
         section.target.messageUid = item.messageUid;
         if (session.snapshot) {
@@ -403,7 +403,12 @@ export function finalizeBatchCommit(ui, result) {
 
 export async function applyBatchChanges(ui, undo = false) {
   const session = ui.batchSession;
-  if (session.edit) throw new Error('请先完成或取消当前编辑。');
+  if (session.edit) {
+    const found = locateBatchGroup(session.scan, session.edit.reviewId);
+    if (changedInput(session.edit, found?.group)) throw new Error('请先完成或取消当前编辑。');
+    session.edit = null;
+    ui.viewport?.();
+  }
   if (!session.scan) throw new Error('请先进行批量检测。');
 
   if (undo && session.undoBatch) {
@@ -428,6 +433,7 @@ function finishBatchEdit(ui, text = ui.batchSession.edit.text) {
   const { group } = found;
   stageEdit(group, text, session.edit.matches);
   session.edit = null;
+  ui.viewport?.();
   ui.say('');
   refreshBatchRows(ui, [group.reviewId]);
 }
@@ -458,7 +464,7 @@ export async function handleBatchClick(ui, data, b, e) {
   if (data.action === 'batch-apply-range' && session.snapshot && session.selection) {
     const matched = applyBatchRange(session.snapshot, session.selection, session.selection.rangeFrom, session.selection.rangeTo);
     syncBatchSelectionDOM(ui);
-    ui.say(matched ? `已选中区间内 ${matched} 条 AI 回复。` : '所选区间内没有符合条件的 AI 回复。');
+    ui.say(matched ? `已选中区间内 ${matched} 条消息。` : '所选区间内没有符合条件的消息。');
     return true;
   }
   if (data.action === 'batch-scan') {
@@ -470,15 +476,20 @@ export async function handleBatchClick(ui, data, b, e) {
     session.detection?.abort();
     session.detection = null;
     session.progress = null;
+    session.scan = null;
+    session.edit = null;
+    session.undoBatch = null;
     session.phase = 'setup';
+    ui.viewport?.();
     ui.render();
     ui.say('已取消批量检测。');
     return true;
   }
   if (data.action === 'batch-back-setup') {
-    if (hasUnappliedBatchEdits(ui) && !ui.confirmLeaveReview('调整范围')) return true;
     session.scan = null;
     session.edit = null;
+    session.undoBatch = null;
+    ui.viewport?.();
     loadBatchSnapshot(ui);
     ui.render();
     return true;
@@ -541,6 +552,7 @@ export async function handleBatchClick(ui, data, b, e) {
       stageEdit(g, '');
     }
     session.edit = null;
+    ui.viewport?.();
     refreshBatchRows(ui, [id]);
     return true;
   }
@@ -569,12 +581,15 @@ export async function handleBatchClick(ui, data, b, e) {
     discardEdits([g]);
     g.kept = true; g.userEdited = false; g.selected = false; g.matches.forEach(m => { m.done = true; });
     session.edit = null;
+    ui.viewport?.();
     refreshBatchRows(ui, [g.reviewId]);
     return true;
   }
   if (data.action === 'cancel-edit' && session.edit) {
     const id = session.edit.reviewId;
     session.edit = null;
+    ui.viewport?.();
+    ui.say('');
     refreshBatchRows(ui, [id]);
     return true;
   }

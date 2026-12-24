@@ -7,8 +7,13 @@ export const MAX_RULE_SET_BYTES = 25 * 1024 * 1024;
 
 const execution = value => value === 'auto' ? 'auto' : 'review';
 const signature = rule => {
-  const { id, enabled, name, ...content } = validateRule(rule);
-  return JSON.stringify(content);
+  if (rule?.kind !== 'regex') return null;
+  try {
+    const { id, enabled, name, ...content } = validateRule(rule);
+    return JSON.stringify(content);
+  } catch {
+    return null;
+  }
 };
 
 export function createRuleSet(settings, now = new Date()) {
@@ -24,6 +29,7 @@ export function createRuleSet(settings, now = new Date()) {
     groups,
     rules,
   };
+  if (settings?.activeBodyPresetName) payload.presetName = settings.activeBodyPresetName;
   if (settings?.ungroupedEnabled === false) payload.ungroupedEnabled = false;
   return payload;
 }
@@ -61,6 +67,7 @@ export function parseRuleSet(text) {
     catch (error) { throw new Error(`第 ${index + 1} 条规则无效：${error.message}`); }
   });
   return {
+    ...(typeof data.presetName === 'string' && data.presetName.trim() ? { presetName: data.presetName.trim() } : {}),
     ruleExecution: execution(data.ruleExecution),
     ...(Object.hasOwn(data, 'ungroupedEnabled') ? { ungroupedEnabled: data.ungroupedEnabled } : {}),
     groups,
@@ -86,7 +93,7 @@ export function applyRuleSet(existing, imported, mode, existingGroups = [], { fo
     }
   }
   if (groups.length > 50) throw new Error('导入后分组超过 50 个。');
-  const seen = new Set(base.map(signature));
+  const seen = new Set(base.map(signature).filter(Boolean));
   const added = [];
   let skipped = 0;
   for (const importedRule of imported.rules) {
