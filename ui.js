@@ -870,10 +870,18 @@ export class RevisionUI {
     if (pending && this.screen === 'review') {
       const locked = '[data-action="apply"],[data-action="undo"],[data-action="finish-review"],[data-action="scan"],[data-action="scan-latest"],[data-action="batch-apply"],[data-action="batch-undo"],[data-action="cleanup-scan"],[data-action="cleanup-apply"],[data-action="cleanup-undo"],[data-edit],[data-toggle],[data-quick-toggle],[data-all]';
       this.dialog.querySelectorAll(locked).forEach(el => { el.disabled = true; });
-      if (this.promptedSave !== pending && !this.c.busy && !this.edit && this.dialog.open && !this.dialog.querySelector('.tr-submodal[open]')) {
+      if (pending.status === 'unconfirmed' && this.promptedSave !== pending && !this.c.busy && !this.edit && this.dialog.open && !this.dialog.querySelector('.tr-submodal[open]')) {
         this.promptedSave = pending;
-        Promise.resolve().then(() => {
-          if (this.c.pendingSave === pending && this.screen === 'review' && !this.edit) return this.run(() => showRecovery(this, { recheck: this.c.supportsServerRecovery && pending.status === 'unconfirmed' }));
+        Promise.resolve().then(async () => {
+          if (this.c.pendingSave !== pending || this.c.busy || this.screen !== 'review' || this.edit) return;
+          try {
+            const res = await this.c.confirmPendingSave({ clearOnUnsaved: true });
+            if (res?.kind === 'batch' || res?.kind === 'cleanup') this.onBatchPendingConfirmed?.(res);
+            this.render();
+            this.say(res?.status === 'old' ? '上次修改未保存，已恢复原状，可重新应用。' : '已确认保存。');
+          } catch {
+            if (this.dialog.open) this.render();
+          }
         });
       }
     }

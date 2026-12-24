@@ -136,6 +136,32 @@ function isEditingInDom(messageId) {
   return typeof document !== 'undefined' && Boolean(document.querySelector?.(`.mes[mesid="${messageId}"] .edit_textarea`));
 }
 
+function isFloorRenderedInDom(index) {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return true;
+  const chatEl = document.getElementById('chat');
+  if (!chatEl || typeof chatEl.querySelector !== 'function') return true;
+  return Boolean(chatEl.querySelector(`.mes[mesid="${index}"]`));
+}
+
+function safeUpdateMessageBlock(c, index, message) {
+  if (typeof c?.updateMessageBlock !== 'function') return;
+  if (!isFloorRenderedInDom(index)) return;
+  try {
+    c.updateMessageBlock(index, message);
+  } catch {
+    // Host DOM rendering errors (e.g. offscreen/truncated floors or modified themes) must never abort saves or rollbacks.
+  }
+}
+
+async function safeEmitMessageEvent(c, type, index) {
+  if (!type || typeof c?.eventSource?.emit !== 'function') return;
+  try {
+    await c.eventSource.emit(type, index);
+  } catch {
+    // Third-party listener errors must not trap saves; assertStable/checkStable validates state immediately after.
+  }
+}
+
 function buildServerBody(c) {
   const group = c.groupId !== undefined && c.groupId !== null && c.groupId !== false;
   const character = c.characters?.[c.characterId];
@@ -819,20 +845,20 @@ export class RevisionController {
     } else if (expected) c.chatMetadata[KEY] = clone(expected);
     this.historyWarning = { key: chatKey(c), message: '正文已保存，修订记录未完全同步，部分撤销可能不可用。' };
   }
-  async confirmPendingSave() {
+  async confirmPendingSave({ clearOnUnsaved = false } = {}) {
     if (this.busy) throw new Error('正在处理保存确认，请稍候。');
     const pending = this.pendingSave;
     if (!pending || pending.chatKey !== chatKey(this.context())) throw new Error('当前聊天没有待确认的保存。');
     this.busy = true;
     this.onChange({ type: 'busy' });
     try {
-      return await this._enqueueRecovery(() => this._confirmPendingSaveCore(pending));
+      return await this._enqueueRecovery(() => this._confirmPendingSaveCore(pending, { clearOnUnsaved }));
     } finally {
       this.busy = false;
       this.onChange();
     }
   }
-  async _confirmPendingSaveCore(pending = this.pendingSave) {
+  async _confirmPendingSaveCore(pending = this.pendingSave, { clearOnUnsaved = false } = {}) {
     if (!pending || pending.chatKey !== chatKey(this.context())) throw new Error('当前聊天没有待确认的保存。');
     const startKey = pending.chatKey;
     const isMulti = (pending.kind === 'batch' || pending.kind === 'cleanup') && Array.isArray(pending.items);
@@ -940,7 +966,7 @@ export class RevisionController {
         msg.mes = item.after;
         if (Array.isArray(msg.swipes)) msg.swipes[item.swipeId] = item.after;
         if (item.messageUid) { msg.extra ??= {}; msg.extra[KEY] ??= {}; msg.extra[KEY].id = item.messageUid; }
-        liveC.updateMessageBlock(liveIndex, msg);
+        safeUpdateMessageBlock(liveC, liveIndex, msg);
       }
       this.runtimeRounds.clear();
       if (kind === 'cleanup') {
@@ -971,7 +997,7 @@ export class RevisionController {
       return { status: 'saved', kind, scanId: pending.scanId ?? null, plan: pending, historyMismatch: serverData?.historyMismatch };
     } catch (error) {
       if (isDetectionCancelled(error) || this.pendingSave !== pending) throw new DetectionCancelledError();
-      if (error instanceof SaveConflictError && error.status === 'old' && this.verifySave !== verifyChatSave) {
+      if (error instanceof SaveConflictError && (error.status === 'old' && this.verifySave !== verifyChatSave || (clearOnUnsaved && error.status === 'unsaved'))) {
         if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
         const liveC = this.context();
         const items = pending.items ?? [];
@@ -983,7 +1009,7 @@ export class RevisionController {
         } else if (items.length) {
           for (const { item, msg, liveIndex } of resolved) {
             if (!restoreMessageFields(msg, item.swipeId, item, item.after, { rollbackUid: true })) clean = false;
-            try { liveC.updateMessageBlock(liveIndex, msg); } catch { clean = false; }
+            safeUpdateMessageBlock(liveC, liveIndex, msg);
           }
           const targetMeta = pending.serverBaseMetaKnown ? pending.serverBaseMeta : pending.localPreMeta;
           if (targetMeta === null) delete liveC.chatMetadata[KEY];
@@ -996,7 +1022,7 @@ export class RevisionController {
           if (found && found.message.mes === pending.text && swipeId(found.message) === pending.round.swipeId) {
             found.message.mes = pending.before;
             if (Array.isArray(found.message.swipes)) found.message.swipes[pending.round.swipeId] = pending.before;
-            liveC.updateMessageBlock(found.index, found.message);
+            safeUpdateMessageBlock(liveC, found.index, found.message);
           } else if (!found || found.message.mes !== pending.before) {
             clean = false;
           }
@@ -1120,9 +1146,7 @@ export class RevisionController {
             if (snap.hadSwipeInfo) msg.swipe_info = clone(snap.swipeInfo);
             else delete msg.swipe_info;
             const liveIdx = c.chat?.indexOf?.(msg) ?? -1;
-            if (liveIdx >= 0) {
-              try { c.updateMessageBlock(liveIdx, msg); } catch {}
-            }
+            if (liveIdx >= 0) safeUpdateMessageBlock(c, liveIdx, msg);
           }
           if (hadMeta) c.chatMetadata[KEY] = clone(prevMeta);
           else delete c.chatMetadata[KEY];
@@ -1156,15 +1180,15 @@ export class RevisionController {
         p.status = 'unconfirmed';
         p.reason = '正在核对本次保存。';
         this.savePendingState();
-        for (const { index } of fresh.rows) c.updateMessageBlock(index, c.chat[index]);
         let saveError = null;
         try {
+          for (const { index } of fresh.rows) safeUpdateMessageBlock(c, index, c.chat[index]);
           if (fresh.rows.some(({ item, saved }) => item.after !== saved.mes) || !sameJson(fresh.metadata[KEY], p.expectedMeta)) {
             checkStable();
             for (const { item, index, saved } of fresh.rows) {
               if (item.after === saved.mes) continue;
               for (const type of [c.eventTypes?.MESSAGE_EDITED, c.eventTypes?.MESSAGE_UPDATED]) {
-                if (type) await c.eventSource.emit(type, index);
+                await safeEmitMessageEvent(c, type, index);
                 checkStable();
               }
             }
@@ -1234,7 +1258,7 @@ export class RevisionController {
               if (Object.hasOwn(saved, key)) local[key] = clone(saved[key]);
               else delete local[key];
             }
-            c.updateMessageBlock(index, local);
+            safeUpdateMessageBlock(c, index, local);
           }
           if (pending.hadTainted) c.chatMetadata.tainted = pending.oldTainted;
           else delete c.chatMetadata.tainted;
@@ -1249,6 +1273,17 @@ export class RevisionController {
       this.busy = false;
       this.onChange();
     }
+  }
+  discardPendingSave() {
+    const pending = this.pendingSave;
+    if (!pending) return;
+    if (typeof pending.restore === 'function') {
+      try { pending.restore(); } catch {}
+    }
+    this.pendingSave = null;
+    this.savePendingState();
+    this.resetBaseline(this.context());
+    this.onChange();
   }
   _resolvePendingTarget(c, item) {
     const chat = c.chat ?? [];
@@ -1288,9 +1323,7 @@ export class RevisionController {
         }
         if (!restoreMessageFields(m, item.swipeId, item, item.after, { rollbackUid })) clean = false;
         const idx = c.chat?.indexOf?.(m);
-        if (idx >= 0) {
-          try { c.updateMessageBlock(idx, m); } catch { clean = false; }
-        }
+        if (idx >= 0) safeUpdateMessageBlock(c, idx, m);
       }
       if (expectedMeta === null || sameJson(c.chatMetadata?.[KEY] ?? null, expectedMeta)) {
         if (preMeta === null) delete c.chatMetadata[KEY];
@@ -1372,14 +1405,13 @@ export class RevisionController {
         }
         return false;
       };
-      if (marked && (!saveStarted || (error instanceof SaveConflictError && error.status === 'old'))) {
+      if (marked && (!saveStarted || (error instanceof SaveConflictError && (error.status === 'old' || error.status === 'unsaved')))) {
         const clean = restore();
         if (!clean) {
           this.pendingSave = { kind: 'single', mode: 'review-status', chatKey: round.chatKey, round, text: round.expected, before: round.expected, status: 'diverged', localPreMeta, serverBaseMeta, serverBaseMetaKnown, expectedMeta, restore };
           this.savePendingState();
         }
       } else if (marked) {
-        if (error.status === 'unsaved' && chatKey(this.context()) === round.chatKey) restore();
         this.pendingSave = {
           kind: 'single',
           mode: 'review-status',
@@ -1525,7 +1557,7 @@ export class RevisionController {
           expectedMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
           const expectedMetaJson = JSON.stringify(expectedMeta);
 
-          liveC.updateMessageBlock(round.messageId, m);
+          safeUpdateMessageBlock(liveC, round.messageId, m);
           const assertStable = () => {
             if (chatKey(this.context()) !== round.chatKey) throw new Error('保存期间聊天已切换，请重新检测。');
             const nowM = this.target(round, copy.expected, { allowEmpty: true });
@@ -1533,10 +1565,10 @@ export class RevisionController {
               throw new Error('保存期间正文发生变化，请重新检测。');
             }
           };
-          await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_EDITED, round.messageId);
+          await safeEmitMessageEvent(liveC, liveC.eventTypes?.MESSAGE_EDITED, round.messageId);
           assertStable();
-          if (liveC.eventTypes.MESSAGE_UPDATED) {
-            await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_UPDATED, round.messageId);
+          if (liveC.eventTypes?.MESSAGE_UPDATED) {
+            await safeEmitMessageEvent(liveC, liveC.eventTypes.MESSAGE_UPDATED, round.messageId);
             assertStable();
           }
 
@@ -1558,7 +1590,7 @@ export class RevisionController {
             if (wroteBody && !saveStarted) rollback();
             throw error;
           }
-          if (wroteBody && (!saveStarted || (error instanceof SaveConflictError && error.status === 'old'))) {
+          if (wroteBody && (!saveStarted || (error instanceof SaveConflictError && (error.status === 'old' || error.status === 'unsaved')))) {
             const clean = rollback();
             if (!clean) {
               this.pendingSave = {
@@ -1569,7 +1601,6 @@ export class RevisionController {
               this.savePendingState();
             }
           } else if (wroteBody) {
-            if (error.status === 'unsaved' && chatKey(this.context()) === round.chatKey) rollback();
             this.pendingSave = {
               kind: 'single', mode: 'body', chatKey: round.chatKey, round, text: copy.expected, before, undo,
               status: error instanceof SaveConflictError ? error.status : 'unconfirmed', reason: error.message,
@@ -1714,7 +1745,7 @@ export class RevisionController {
           const expectedMetaJson = JSON.stringify(expectedMeta);
 
           for (const item of resolvedItems) {
-            liveC.updateMessageBlock(item.messageId, item.liveMessage);
+            safeUpdateMessageBlock(liveC, item.messageId, item.liveMessage);
           }
           const assertAllStable = () => {
             const nowC = this.context();
@@ -1742,10 +1773,10 @@ export class RevisionController {
             }
           };
           for (const item of resolvedItems) {
-            await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_EDITED, item.messageId);
+            await safeEmitMessageEvent(liveC, liveC.eventTypes?.MESSAGE_EDITED, item.messageId);
             assertAllStable();
-            if (liveC.eventTypes.MESSAGE_UPDATED) {
-              await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_UPDATED, item.messageId);
+            if (liveC.eventTypes?.MESSAGE_UPDATED) {
+              await safeEmitMessageEvent(liveC, liveC.eventTypes.MESSAGE_UPDATED, item.messageId);
               assertAllStable();
             }
           }
@@ -1768,7 +1799,7 @@ export class RevisionController {
             if (wroteBody && !saveStarted) runRollback();
             throw error;
           }
-          if (wroteBody && (!saveStarted || (error instanceof SaveConflictError && error.status === 'old'))) {
+          if (wroteBody && (!saveStarted || (error instanceof SaveConflictError && (error.status === 'old' || error.status === 'unsaved')))) {
             const clean = expectedMeta === null ? rollback() : runRollback();
             if (!clean) {
               this.pendingSave = {
@@ -1779,7 +1810,6 @@ export class RevisionController {
               this.savePendingState();
             }
           } else if (wroteBody) {
-            if (error.status === 'unsaved' && chatKey(this.context()) === targetChatKey) runRollback();
             this.pendingSave = {
               kind, mode: 'body', chatKey: targetChatKey, scanId, operationId, cleanupSummary, undo,
               status: error instanceof SaveConflictError ? error.status : 'unconfirmed', reason: error.message,

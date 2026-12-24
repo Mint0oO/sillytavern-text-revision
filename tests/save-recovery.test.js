@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RevisionController, KEY, verifyChatSave, verifyBatchChatSave } from '../controller.js';
 import { attachAutoDetection } from '../auto-detection.js';
-import { recoveryOptions } from '../ui-review-panel.js';
+import { recoveryOptions, renderPendingSaveBanner } from '../ui-review-panel.js';
 import { storeEditDraft, loadReviewDrafts } from '../ui-drafts.js';
 
 const copy = value => JSON.parse(JSON.stringify(value));
@@ -118,15 +118,32 @@ test('deferred edits survive switching chats and refreshing, without changing th
   assert.equal(f.c.deferredDrafts.size, 0);
 });
 
-test('old body after draft persistence offers a retry across refresh, then notifies the host and keeps undo', async t => {
+test('clean unsaved rollback does not create pendingSave or lock the panel', async t => {
   const f = fixture(t);
   const r = await f.c.detect(0);
   f.skip = true;
   await assert.rejects(f.c.commit(r), /仍保留原文/);
-  assert.equal(f.c.pendingSave.status, 'unsaved');
+  assert.equal(f.c.pendingSave, null);
   assert.equal(f.ctx.chat[0].mes, f.disk[1].mes);
+  assert.equal(f.c.editable(r), true);
+  // Retry immediately works once server saves again.
+  f.skip = false;
+  assert.equal(await f.c.commit(r), 2);
+  assert.equal(f.c.pendingSave, null);
+});
+
+test('old body after unconfirmed save offers a retry across refresh, then notifies the host and keeps undo', async t => {
+  const f = fixture(t);
+  const r = await f.c.detect(0);
+  f.skip = true;
+  f.failures = 2;
+  await assert.rejects(f.c.commit(r), /断线/);
+  assert.equal(f.c.pendingSave.status, 'unconfirmed');
   const proposed = f.c.pendingSave.text;
   f.refresh();
+  await assert.rejects(f.c.confirmPendingSave(), /仍保留原文/);
+  assert.equal(f.c.pendingSave.status, 'unsaved');
+  assert.equal(f.ctx.chat[0].mes, f.disk[1].mes);
   const preview = await f.c.inspectPending();
   assert.equal(preview.canRetry, true);
   const options = recoveryOptions(f.c.pendingSave, preview);
@@ -147,7 +164,8 @@ test('an old review flag cannot be confirmed as saved after refresh', async t =>
   const f = fixture(t);
   const r = await f.c.detect(0);
   f.skip = true;
-  await assert.rejects(f.c.finishReview(r), /审阅/);
+  f.failures = 2;
+  await assert.rejects(f.c.finishReview(r), /断线/);
   f.refresh();
   await assert.rejects(f.c.confirmPendingSave(), /审阅/);
   f.skip = false;
@@ -187,6 +205,7 @@ test('two independent pending chats survive reload and clearing one keeps the ot
   const f = fixture(t);
   const r = await f.c.detect(0);
   f.skip = true;
+  f.failures = 2;
   await assert.rejects(f.c.commit(r));
   f.ctx.chatId = 'B';
   f.ctx.chatMetadata = {};
@@ -195,6 +214,7 @@ test('two independent pending chats survive reload and clearing one keeps the ot
   f.skip = false;
   const b = await f.c.detect(0);
   f.skip = true;
+  f.failures = 2;
   await assert.rejects(f.c.commit(b));
   f.refresh();
   assert.equal(f.c.pendingByChat.size, 2);
@@ -209,6 +229,7 @@ test('third party body requires comparison, rechecks before overwrite, and rejec
   const f = fixture(t);
   const r = await f.c.detect(0);
   f.skip = true;
+  f.failures = 2;
   await assert.rejects(f.c.commit(r));
   f.disk[1].swipes[0] = f.disk[1].mes = '另一篇正文。';
   const preview = await f.c.inspectPending();
@@ -232,6 +253,7 @@ test('adopting a new swipe synchronizes current text, version and swipe informat
   const f = fixture(t);
   const r = await f.c.detect(0);
   f.skip = true;
+  f.failures = 2;
   await assert.rejects(f.c.commit(r));
   Object.assign(f.disk[1], { swipe_id: 1, swipes: [r.base, '新版'], mes: '新版', swipe_info: [{}, { gen_started: 'new' }] });
   const preview = await f.c.inspectPending();
@@ -242,10 +264,11 @@ test('adopting a new swipe synchronizes current text, version and swipe informat
   assert.equal(f.ctx.chat[0].swipe_info[1].gen_started, 'new');
 });
 
-test('failed verification offers a recheck and keeps technical details and draft text safe', () => {
+test('failed verification offers a recheck and discard escape hatch while keeping draft text safe', () => {
   const html = recoveryOptions({ status: 'unconfirmed', text: '</textarea><img>', before: '原文' }, null, '离线 <error>');
   assert.match(html, /重新核对/);
   assert.match(html, /先关闭/);
+  assert.match(html, /discard-pending/);
   assert.doesNotMatch(html, /稍后处理/);
   assert.match(html, /查看原因/);
   assert.match(html, /离线 &lt;error&gt;/);
@@ -257,7 +280,9 @@ test('failed retryPendingSave rolls back local chat and metadata, and review-sta
   f.ctx.chat[0].extra.token_count = 77;
   const r = await f.c.detect(0);
   f.skip = true;
-  await assert.rejects(f.c.commit(r), /仍保留原文/);
+  f.failures = 2;
+  await assert.rejects(f.c.commit(r), /断线/);
+  await assert.rejects(f.c.confirmPendingSave(), /仍保留原文/);
   assert.equal(f.c.pendingSave.status, 'unsaved');
   const beforeMes = f.ctx.chat[0].mes;
   const beforeMeta = copy(f.ctx.chatMetadata);
@@ -267,7 +292,7 @@ test('failed retryPendingSave rolls back local chat and metadata, and review-sta
   assert.equal(f.c.pendingSave.status, 'unsaved');
   assert.equal(f.ctx.chat[0].mes, beforeMes);
   assert.deepEqual(f.ctx.chat[0].swipes, [beforeMes]);
-  assert.deepEqual(f.ctx.chatMetadata, beforeMeta);
+  assert.deepEqual(copy(f.ctx.chatMetadata), beforeMeta);
 
   // Resolve and verify review-status retry does not delete token_count.
   await f.c.resolvePendingWithServer(await f.c.inspectPending());
@@ -275,10 +300,101 @@ test('failed retryPendingSave rolls back local chat and metadata, and review-sta
   f.ctx.chat[0].extra.token_count = 88;
   const r2 = await f.c.detect(0);
   f.skip = true;
-  await assert.rejects(f.c.finishReview(r2), /审阅/);
+  f.failures = 2;
+  await assert.rejects(f.c.finishReview(r2), /断线/);
   assert.equal(f.ctx.chat[0].extra.token_count, 88);
   f.skip = false;
   await f.c.retryPendingSave(await f.c.inspectPending());
   assert.equal(f.ctx.chat[0].extra.token_count, 88);
   assert.equal(f.disk[0].chat_metadata[KEY].rounds[0].reviewed, true);
+});
+
+test('unrendered floor DOM and crashing updateMessageBlock/listeners never abort saves or trap pendingSave', async t => {
+  const f = fixture(t);
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  let renderedMes = new Set();
+  const fakeChat = { querySelector: sel => renderedMes.has(sel) ? {} : null };
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: { getElementById: id => id === 'chat' ? fakeChat : null, querySelector: () => null },
+  });
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else delete globalThis.document;
+  });
+
+  // 1) Unrendered floor (e.g. chat_truncation / BaiBai Tools): updateMessageBlock is skipped cleanly.
+  let updateCalls = 0;
+  f.ctx.updateMessageBlock = () => {
+    updateCalls++;
+    throw new TypeError("Cannot read properties of undefined (reading 'getAttribute')");
+  };
+  const r = await f.c.detect(0);
+  await f.c.commit(r);
+  assert.equal(updateCalls, 0);
+  assert.equal(f.c.pendingSave, null);
+  assert.equal(f.disk[1].mes, f.ctx.chat[0].mes);
+
+  // Also verify retryPendingSave, confirmPendingSave, and resolvePendingWithServer skip unrendered floors.
+  const r2 = await f.c.detect(1);
+  f.skip = true;
+  f.failures = 2;
+  await assert.rejects(f.c.commit(r2), /断线/);
+  f.skip = false;
+  assert.equal((await f.c.retryPendingSave(await f.c.inspectPending())).status, 'saved');
+  assert.equal(updateCalls, 0);
+
+  const r3 = await f.c.detect(1);
+  f.failures = 1;
+  await f.c.commit(r3);
+  assert.equal(f.c.pendingSave, null);
+  assert.equal(updateCalls, 0);
+
+  // 2) Rendered floor where updateMessageBlock and MESSAGE_UPDATED listener both throw.
+  renderedMes = new Set(['.mes[mesid="0"]']);
+  f.ctx.eventSource.emit = async type => {
+    if (type === 'MESSAGE_UPDATED') throw new Error('third-party listener crashed');
+  };
+  f.ctx.chat[0].mes = '她极其紧张。';
+  f.ctx.chat[0].swipes[0] = '她极其紧张。';
+  await f.ctx.saveChat();
+  const r4 = await f.c.detect(0);
+  await f.c.commit(r4);
+  assert.ok(updateCalls > 0);
+  assert.equal(f.c.pendingSave, null);
+  assert.equal(f.disk[1].mes, f.ctx.chat[0].mes);
+
+  // Also verify resolvePendingWithServer completes cleanly when updateMessageBlock throws on a rendered floor.
+  f.ctx.chat[0].mes = '她极其冷静。';
+  f.ctx.chat[0].swipes[0] = '她极其冷静。';
+  await f.ctx.saveChat();
+  f.skip = true;
+  f.failures = 2;
+  const r5 = await f.c.detect(0);
+  await assert.rejects(f.c.commit(r5), /断线/);
+  await f.c.resolvePendingWithServer(await f.c.inspectPending());
+  assert.equal(f.c.pendingSave, null);
+});
+
+test('silent background confirmPendingSave clears clean unsaved lock and discardPendingSave releases lock', async t => {
+  const f = fixture(t);
+  const r = await f.c.detect(0);
+  f.skip = true;
+  f.failures = 2;
+  await assert.rejects(f.c.commit(r), /断线/);
+  assert.equal(f.c.pendingSave.status, 'unconfirmed');
+  const res = await f.c.confirmPendingSave({ clearOnUnsaved: true });
+  assert.equal(res.status, 'old');
+  assert.equal(f.c.pendingSave, null);
+  assert.equal(f.ctx.chat[0].mes, f.disk[1].mes);
+
+  // Manual escape hatch clears diverged pending lock immediately.
+  f.skip = true;
+  f.failures = 2;
+  await assert.rejects(f.c.commit(r), /断线/);
+  const banner = renderPendingSaveBanner({ c: f.c });
+  assert.match(banner, /inspect-save/);
+  assert.match(banner, /discard-pending/);
+  f.c.discardPendingSave();
+  assert.equal(f.c.pendingSave, null);
 });

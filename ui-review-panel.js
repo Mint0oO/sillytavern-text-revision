@@ -53,7 +53,8 @@ export function renderPendingSaveBanner(ui) {
   const ctx = ui.c.context?.();
   if (ctx && p.chatKey !== chatKey(ctx)) return '';
   const view = button('处理保存', 'data-action="inspect-save"');
-  return `<div class="tr-save-pending" role="status"><span>${esc(pendingTitle(p))}</span>${view}</div>`;
+  const ignore = button('忽略', 'data-action="discard-pending"');
+  return `<div class="tr-save-pending" role="status"><span>${esc(pendingTitle(p))}</span><span>${view}${ignore}</span></div>`;
 }
 
 export function recoveryOptions(p, preview, error = '', retryFailed = false) {
@@ -85,7 +86,9 @@ export function recoveryOptions(p, preview, error = '', retryFailed = false) {
   const retry = preview?.canRetry;
   const primary = retry ? button(preview.changed ? '使用修改稿' : '重新保存', 'class="tr-primary" data-action="retry-pending"')
     : button('重新核对', 'class="tr-primary" data-action="confirm-save"');
-  const useServer = !error ? button(reload ? '重载聊天' : isReview ? '不保存标记' : '保留酒馆版本', 'data-action="resolve-pending-server"') : '';
+  const useServer = !error
+    ? button(reload ? '重载聊天' : isReview ? '不保存标记' : '保留酒馆版本', 'data-action="resolve-pending-server"')
+    : button('忽略锁定', 'data-action="discard-pending"');
   const warning = p.storageFailed ? '<p role="alert" class="tr-decision-note tr-attention">浏览器暂存失败，刷新前请先保存或复制修改稿。</p>' : '';
   const reason = error || (!preview?.canRetry && p.reason);
   const details = reason ? `<details class="tr-decision-details"><summary>查看原因</summary><p>${esc(reason)}</p></details>` : '';
@@ -394,6 +397,15 @@ export async function handleReviewClick(ui, data, b, e) {
         await showRecovery(ui, { retryFailed });
         if (!retryFailed && ui.c.pendingSave === pending && ui.recoveryModal.open) throw error;
       }
+      return true;
+    }
+    case 'discard-pending': {
+      if (!globalThis.confirm('确定忽略这次未确认的保存并解除锁定吗？')) return true;
+      ui.recoveryModal?.close();
+      ui.c.discardPendingSave();
+      ui.onPendingResolved?.({ reloaded: false });
+      ui.render();
+      ui.say('已解除锁定，可继续使用。');
       return true;
     }
     case 'resolve-pending-server': {
