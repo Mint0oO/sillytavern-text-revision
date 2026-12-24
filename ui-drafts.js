@@ -1,50 +1,45 @@
-// Session-scoped draft persistence for unfinished inline sentence edits.
-import { clone } from './controller.js';
+// Inline edits belong to the current panel. Keep the previous proposal for
+// partial applies, history snapshots, and leaving the panel without applying.
+import { proposal, ready } from './engine.js';
 
-export const DRAFT_STORAGE_KEY = 'henge-review-drafts-v1';
-
-export function loadReviewDrafts(storageKey = DRAFT_STORAGE_KEY) {
-  const drafts = new Map();
-  try {
-    for (const item of JSON.parse(sessionStorage.getItem(storageKey) || '[]')) {
-      if (item?.key && typeof item.text === 'string') drafts.set(item.key, item);
-    }
-  } catch { /* Private browsing may disable session storage. */ }
-  return drafts;
+function restoreProposal(group) {
+  const previous = group.beforeEdit;
+  for (const key of Object.keys(group)) if (!Object.hasOwn(previous, key)) delete group[key];
+  Object.assign(group, previous);
 }
 
-export function saveReviewDrafts(drafts, storageKey = DRAFT_STORAGE_KEY, onError = () => {}) {
-  try {
-    const items = [...drafts.values()].map(({ key, roundId, groupId, text, expanded, chatKey, messageUid, swipeId, versionKey, expected, rulesKey, values }) => ({
-      key, roundId, groupId, text, expanded, chatKey, messageUid, swipeId, versionKey, expected, rulesKey, values,
-    }));
-    sessionStorage.setItem(storageKey, JSON.stringify(items));
-  } catch {
-    onError('浏览器无法保存草稿；关闭或刷新前请复制输入内容。');
+export function stageEdit(group, text, matches = group.matches) {
+  if (text === proposal(group)) return;
+  group.beforeEdit ??= structuredClone(group);
+  const previous = group.beforeEdit;
+  if (text === proposal(previous)) {
+    restoreProposal(group);
+    return;
+  }
+  group.matches = structuredClone(matches);
+  group.kept = false;
+  group.manual = false;
+  group.manual = text !== proposal(group);
+  group.draft = text;
+  group.userEdited = true;
+  group.selected = ready(group);
+}
+
+export function discardEdits(groups = [], { legacy = true } = {}) {
+  for (const g of groups) {
+    if (g.beforeEdit) {
+      restoreProposal(g);
+    } else if (legacy && (g.userEdited || (g.manual && g.draft !== (g.applied ?? g.original)))) {
+      // Older records could contain an unfinished edit with no original proposal.
+      g.userEdited = false;
+      g.manual = g.applied != null;
+      g.draft = g.applied ?? null;
+      g.selected = false;
+      g.kept = true;
+    }
   }
 }
 
-export function matchDraftForRound(drafts, round, groupId) {
-  const key = `${round.id}:${groupId}`, saved = drafts.get(key);
-  if (!saved || !round.groups?.[groupId]) return null;
-  if (saved.chatKey !== round.chatKey || saved.messageUid !== round.messageUid || saved.swipeId !== round.swipeId || saved.expected !== round.expected || saved.rulesKey !== round.rulesKey) return null;
-  if (saved.versionKey && round.versionKey && saved.versionKey !== round.versionKey) return null;
-  const matches = clone(round.groups[groupId].matches);
-  for (const match of matches) if (Object.hasOwn(saved.values ?? {}, match.id)) match.value = saved.values[match.id];
-  return { ...saved, matches };
-}
-
-export function storeEditDraft(drafts, round, edit, storageKey = DRAFT_STORAGE_KEY, onError = () => {}) {
-  if (!edit || !round) return;
-  Object.assign(edit, {
-    chatKey: round.chatKey,
-    messageUid: round.messageUid,
-    swipeId: round.swipeId,
-    versionKey: round.versionKey,
-    expected: round.expected,
-    rulesKey: round.rulesKey,
-    values: Object.fromEntries(edit.matches.map(match => [match.id, match.value])),
-  });
-  drafts.set(edit.key, edit);
-  saveReviewDrafts(drafts, storageKey, onError);
+export function changedInput(edit, group) {
+  return Boolean(edit && group && edit.text !== proposal(group));
 }

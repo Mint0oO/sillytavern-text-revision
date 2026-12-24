@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RevisionController, KEY, SaveConflictError, verifyChatSave } from '../controller.js';
+import { stageEdit, discardEdits } from '../ui-drafts.js';
 import { DEFAULT_RULES, ENGINE_VERSION, validateRule } from '../engine.js';
 import { createRuleDraft, simpleRule } from '../rule-editor.js';
 
@@ -406,7 +407,7 @@ test('confirmPendingSave turns diverged instead of overwriting third-party local
   assert.notEqual(f.ctx.chat[0].mes, before);
 });
 
-test('ten pinned manual-edit floors reject detecting an eleventh floor without mutating UID', async () => {
+test('ten older manual edits do not block detection or editing on the next floor', async () => {
   const f = fixture();
   f.ctx.chat = Array.from({ length: 11 }, (_, i) => ({ is_user: false, mes: `第${i}层极其疲惫。`, swipe_id: 0, swipes: [`第${i}层极其疲惫。`], extra: {} }));
   for (let i = 0; i < 10; i++) {
@@ -416,8 +417,9 @@ test('ten pinned manual-edit floors reject detecting an eleventh floor without m
     r.groups[0].userEdited = true;
     f.ctl.syncRound(r);
   }
-  await assert.rejects(f.ctl.detect(10), /已有 10 个楼层保留未应用的手工修改或草稿/);
-  assert.equal(f.ctx.chat[10].extra?.[KEY]?.id, undefined);
+  const current = await f.ctl.detect(10);
+  assert.ok(f.ctl.editable(current));
+  assert.equal(f.ctl.history().filter(r => !r.logOnly).length, 10);
 });
 
 test('single-floor delete-entire-reply remains undoable after reload', async () => {
@@ -439,4 +441,85 @@ test('single-floor delete-entire-reply remains undoable after reload', async () 
   assert.equal(reloaded.canUndoRound(loadedRound), true);
   await reloaded.commit(loadedRound, { undo: true });
   assert.equal(f.ctx.chat[0].mes, '只有这一句极其多余。');
+});
+
+test('a previous floor can become the last reply with a stale active swipe', async () => {
+  const f = fixture(), m = f.ctx.chat[0];
+  f.ctx.chat.push({ mes: '下一条回复。' });
+  await f.ctl.detect(0);
+  f.ctx.chat.pop();
+  m.swipes[1] = '旧副本';
+  const before = m.mes;
+  assert.equal(f.ctl.freshRound(f.ctl.captureTarget(0)), null);
+  const r = await f.ctl.detect(0);
+  assert.equal(r.base, before);
+  assert.deepEqual(m.swipes, ['另一个版本。', '旧副本']);
+  m.swipes[1] = '检测后第三方改写';
+  await assert.rejects(f.ctl.commit(r), /已变化/);
+  assert.equal(m.mes, before);
+  m.swipes[1] = '旧副本';
+  await f.ctl.commit(r);
+  assert.notEqual(m.mes, before);
+  assert.deepEqual(f.disk()[0].swipes, ['另一个版本。', m.mes]);
+  f.ctl.runtimeRounds.clear();
+  await f.ctl.commit(f.ctl.current(), { undo: true });
+  assert.deepEqual(m.swipes, ['另一个版本。', before]);
+});
+
+test('a failed write restores the exact stale or absent swipe', async () => {
+  for (const swipes of [[], ['旧稿'], [null]]) {
+    const f = fixture(), m = f.ctx.chat[0], before = m.mes;
+    m.swipe_id = 0;
+    m.swipes = structuredClone(swipes);
+    const r = await f.ctl.detect();
+    f.ctl.verifySave = async () => { throw new SaveConflictError('old', '旧正文'); };
+    await assert.rejects(f.ctl.commit(r), /旧正文/);
+    assert.equal(m.mes, before);
+    assert.deepEqual(m.swipes, swipes);
+    assert.equal(f.ctl.pendingSave, null);
+  }
+});
+
+test('partial application stores only confirmed manual edits and ignores old pending work on reload', async () => {
+  const f = fixture(), r = await f.ctl.detect();
+  stageEdit(r.groups[0], '手动确认。');
+  stageEdit(r.groups[1], '临时内容。');
+  r.groups[1].selected = false;
+  await f.ctl.commit(r);
+  assert.match(f.ctx.chat[0].mes, /手动确认/);
+  assert.doesNotMatch(JSON.stringify(f.ctx.chatMetadata), /临时内容|beforeEdit/);
+  assert.equal(r.groups[1].draft, '临时内容。');
+  discardEdits(r.groups);
+  assert.equal(r.groups[0].draft, '手动确认。');
+  assert.notEqual(r.groups[1].draft, '临时内容。');
+  const stored = f.ctx.chatMetadata[KEY].rounds[0];
+  Object.assign(stored.groups[1], { manual: true, userEdited: true, draft: '旧版未应用手改', selected: true });
+  f.ctl.runtimeRounds.clear();
+  const reloaded = f.ctl.current();
+  assert.notEqual(reloaded.groups[1].draft, '旧版未应用手改');
+  assert.equal(reloaded.groups[0].draft, '手动确认。');
+  assert.ok(f.ctl.canUndoRound(reloaded));
+});
+
+test('pending saves in two chats stay isolated through reload', () => {
+  const prev = globalThis.sessionStorage, store = new Map();
+  globalThis.sessionStorage = { getItem: k => store.get(k), setItem: (k,v) => store.set(k,v), removeItem: k => store.delete(k) };
+  try {
+    const {ctx,ctl} = fixture();
+    for (const id of ['A','B']) {
+      ctx.chatId = id;
+      ctl.assertIdle();
+      ctl.pendingSave = { chatKey: JSON.stringify([null,0,id]), text: id, status: 'unconfirmed' };
+      ctl.savePendingState();
+    }
+    const reloaded = new RevisionController(() => ctx);
+    assert.equal(reloaded.pendingSave.text, 'B');
+    reloaded.pendingSave = null;
+    reloaded.savePendingState();
+    ctx.chatId = 'A';
+    assert.equal(new RevisionController(() => ctx).pendingSave.text, 'A');
+  } finally {
+    if (prev === undefined) delete globalThis.sessionStorage;
+    else globalThis.sessionStorage = prev;
+  }
 });

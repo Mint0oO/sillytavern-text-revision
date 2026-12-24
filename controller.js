@@ -1,6 +1,7 @@
 import { DEFAULT_RULES, DEFAULT_EXCLUDE_TAGS, ENGINE_VERSION, applySelected, rebuild, ready, hasUnappliedManualEdits, newId, normalizeScope, scopeKey } from './engine.js';
+import { discardEdits } from './ui-drafts.js';
 import { scanPrepared } from './scanner.js';
-import { HISTORY_FORMAT_VERSION, compactRound, boundHistory, migrateRounds, upsertRound, mergeBatchHistory, pinnedFloorKeys, stampReviewedMeta, hasReviewedFingerprints, restoreBase, restoreUndoGroups, textKey } from './history-store.js';
+import { HISTORY_FORMAT_VERSION, compactRound, boundHistory, migrateRounds, upsertRound, mergeBatchHistory, stampReviewedMeta, hasReviewedFingerprints, restoreBase, restoreUndoGroups, textKey } from './history-store.js';
 import { effectiveRules, legacyPriorityValues, legacyPriorityRules, migrateRulePriorities } from './rule-groups.js';
 import { buildCleanupText, cleanupRulesKey, cleanupSummaryForScan } from './cleanup-engine.js';
 import { ensureBodyPresets } from './body-presets.js';
@@ -9,7 +10,10 @@ export const KEY = 'text_revision';
 export const clone = value => structuredClone(value);
 export const chatKey = c => JSON.stringify([c.groupId ?? null, c.characterId ?? null, c.chatId ?? c.getCurrentChatId?.()]);
 export const hasActiveChat = c => Boolean(c && (c.chatId || c.getCurrentChatId?.()));
-export const swipeId = m => m?.swipe_id ?? 0;
+export const swipeId = m => {
+  const id = m?.swipe_id ?? 0;
+  return typeof id === 'string' && /^\d+$/.test(id) ? Number(id) : id;
+};
 export const messageRole = m => !m || m.is_system ? 'system' : (m.is_user ? 'user' : 'assistant');
 export const detectSwipeMode = m => Array.isArray(m?.swipes) ? 'swipes' : 'none';
 export const isMessageSlot = (m, { includeUser = false } = {}) => Boolean(m && !m.is_system && typeof m.mes === 'string' && (!m.is_user || includeUser));
@@ -26,6 +30,28 @@ export const hasConsistentSwipe = (message, sid = swipeId(message), expectedText
   const slot = message.swipes[sid];
   return slot === undefined || slot === expectedText;
 };
+// The host may update mes without refreshing the active swipe. Remember the
+// discrepancy at scan time so a later edit to that slot is still detected.
+export function swipeBaseline(message, sid = swipeId(message)) {
+  if (!Array.isArray(message?.swipes)) return null;
+  if (!Number.isSafeInteger(sid) || sid < 0 || sid > message.swipes.length ||
+      (message.swipe_id == null && message.swipes.length > 1)) return 'ambiguous';
+  const slot = message.swipes[sid];
+  if (slot === message.mes) return null;
+  if (slot != null && typeof slot !== 'string') return 'ambiguous';
+  return [message.swipes.length, typeof slot, textKey(slot)].join(':');
+}
+
+function matchesSwipe(message, baseline) {
+  const current = swipeBaseline(message);
+  return current === (baseline ?? null) || (baseline != null && baseline !== 'ambiguous' && current === null);
+}
+
+function matchesPreviousSwipe(message, item) {
+  if (!Array.isArray(message.swipes)) return !item?.hadSwipes;
+  return item?.hadSwipes ? message.swipes[item.swipeId] === item.swipeText : hasConsistentSwipe(message);
+}
+
 export const hasStrictSwipe = (message, sid = swipeId(message), expectedText = message?.mes) => {
   if (!Array.isArray(message?.swipes)) return true;
   if (!Number.isInteger(sid) || sid < 0 || sid >= message.swipes.length) return false;
@@ -39,11 +65,16 @@ const stripRuleNames = rules => Array.isArray(rules)
     return rest;
   })
   : rules;
+const ruleFingerprints = new WeakMap();
 export const rulesKey = settings => {
   const input = JSON.stringify([settings.enabled !== false, settings.ruleExecution ?? 'review', settings.ungroupedEnabled !== false, stripRuleNames(settings.rules), settings.ruleGroups]);
+  const cached = ruleFingerprints.get(settings);
+  if (cached?.input === input) return cached.key;
   let hash = 0xcbf29ce484222325n;
   for (let i = 0; i < input.length; i++) hash = BigInt.asUintN(64, (hash ^ BigInt(input.charCodeAt(i))) * 0x100000001b3n);
-  return `${input.length}:${hash.toString(16)}`;
+  const key = `${input.length}:${hash.toString(16)}`;
+  ruleFingerprints.set(settings, { input, key });
+  return key;
 };
 
 export function locateMessageTarget(chat, target, { allowEmpty = false, includeUser = false, expectedRole = null } = {}) {
@@ -91,6 +122,7 @@ function snapshotMessageFields(m, sid) {
   return {
     mes: m?.mes,
     hadSwipes: hasSwipes,
+    swipeLength: hasSwipes ? m.swipes.length : undefined,
     swipeText: hasSwipes ? m.swipes[sid] : undefined,
     hadTokenCount,
     tokenCount: hadTokenCount ? clone(m.extra.token_count) : undefined,
@@ -108,8 +140,12 @@ function restoreMessageFields(m, sid, item, afterText, { rollbackUid = false } =
   else if (m.mes !== item.before) clean = false;
 
   if (item.hadSwipes && Array.isArray(m.swipes)) {
-    if (m.swipes[sid] === afterText) m.swipes[sid] = item.swipeText !== undefined ? item.swipeText : item.before;
-    else if (m.swipes[sid] !== (item.swipeText !== undefined ? item.swipeText : item.before)) clean = false;
+    if (m.swipes[sid] === afterText) {
+      if (item.swipeText !== undefined) m.swipes[sid] = item.swipeText;
+      else if (item.swipeLength === undefined) m.swipes[sid] = item.before;
+      else if (item.swipeLength === sid && m.swipes.length === sid + 1) m.swipes.pop();
+      else delete m.swipes[sid];
+    } else if (m.swipes[sid] !== item.swipeText) clean = false;
   }
 
   if (item.hadTokenCount) {
@@ -134,6 +170,32 @@ function restoreMessageFields(m, sid, item, afterText, { rollbackUid = false } =
 
 function isEditingInDom(messageId) {
   return typeof document !== 'undefined' && Boolean(document.querySelector?.(`.mes[mesid="${messageId}"] .edit_textarea`));
+}
+
+function isFloorRenderedInDom(index) {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return true;
+  const chatEl = document.getElementById('chat');
+  if (!chatEl || typeof chatEl.querySelector !== 'function') return true;
+  return Boolean(chatEl.querySelector(`.mes[mesid="${index}"]`));
+}
+
+function safeUpdateMessageBlock(c, index, message) {
+  if (typeof c?.updateMessageBlock !== 'function') return;
+  if (!isFloorRenderedInDom(index)) return;
+  try {
+    c.updateMessageBlock(index, message);
+  } catch {
+    // Host DOM rendering errors (e.g. offscreen/truncated floors or modified themes) must never abort saves or rollbacks.
+  }
+}
+
+async function safeEmitMessageEvent(c, type, index) {
+  if (!type || typeof c?.eventSource?.emit !== 'function') return;
+  try {
+    await c.eventSource.emit(type, index);
+  } catch {
+    // Third-party listener errors must not trap saves; assertStable/checkStable validates state immediately after.
+  }
 }
 
 function buildServerBody(c) {
@@ -202,14 +264,13 @@ export class RevisionController {
     this.detectionSequence = 0;
     this.detectionTasks = new WeakMap();
     this.writeTail = Promise.resolve();
-    this.pendingSave = this.loadPendingState();
+    this.pendingByChat = this.loadPendingState();
     this.runtimeRounds = new Map();
     this.recordSaveError = null;
     // Runtime-only server baseline & persisted UID tracker (NEVER stored on round objects).
     this.serverBaseline = { chatKey: null, meta: null, known: false };
     this.persistedUids = new Set();
     this.undoCleanup = null;
-    this.getProtectedDraftFloors = () => new Set();
   }
   settings() {
     const c = this.context();
@@ -295,13 +356,6 @@ export class RevisionController {
     this.ensureServerBaseline(c);
     return this.persistedUids.has(`${chatKey(c)}:${uid}`);
   }
-  protectedFloors(rounds = this.context().chatMetadata?.[KEY]?.rounds ?? []) {
-    const extra = new Set();
-    try {
-      for (const uid of this.getProtectedDraftFloors?.() ?? []) if (uid) extra.add(uid);
-    } catch { /* ignore UI callback errors */ }
-    return pinnedFloorKeys(rounds, extra);
-  }
   history() {
     const c = this.context();
     const metadata = c.chatMetadata?.[KEY];
@@ -315,19 +369,21 @@ export class RevisionController {
     return (metadata.rounds ?? []).map(record => {
       const runtime = this.runtimeRounds.get(record.id);
       if (record.logOnly) { this.runtimeRounds.delete(record.id); return record; }
-      if (runtime && (textKey(runtime.expected) !== record.expectedKey || runtime.reviewed !== record.reviewed || (runtime.log?.length ?? 0) !== (record.log?.length ?? 0))) {
+      if (runtime && ((runtime.expectedKey ?? textKey(runtime.expected)) !== record.expectedKey || runtime.reviewed !== record.reviewed || (runtime.log?.length ?? 0) !== (record.log?.length ?? 0))) {
         this.runtimeRounds.delete(record.id);
       }
       if (this.runtimeRounds.has(record.id)) return runtime;
       const matches = (c.chat ?? []).filter(message => message?.extra?.[KEY]?.id === record.messageUid);
       const message = matches.length === 1 ? matches[0] : null;
-      if (!message || swipeId(message) !== record.swipeId || messageVersionKey(message, record.swipeId) !== record.versionKey || textKey(message.mes) !== record.expectedKey || !hasConsistentSwipe(message, record.swipeId, message.mes)) return record;
+      if (!message || swipeId(message) !== record.swipeId || messageVersionKey(message, record.swipeId) !== record.versionKey || textKey(message.mes) !== record.expectedKey || !matchesSwipe(message, record.swipeBaseline)) return record;
       const base = restoreBase(message.mes, record.groups, record.baseKey, record.blankLinePatches);
       if (base === null) return record;
-      const hydrated = { ...record, base, expected: message.mes };
+      const hydrated = { ...record, groups: clone(record.groups), base, expected: message.mes };
+      discardEdits(hydrated.groups);
       if (hydrated.undo) {
         const groups = hydrated.undo.groups ?? restoreUndoGroups(hydrated.groups, hydrated.undo.patches);
         if (!groups) return record;
+        discardEdits(groups);
         hydrated.undo = { ...hydrated.undo, groups, text: rebuildWithPatches(base, groups, hydrated.undo.blankLinePatches) };
       }
       this.runtimeRounds.set(record.id, hydrated);
@@ -353,27 +409,35 @@ export class RevisionController {
       }
     }
     if (touched) round.touchedAt = Date.now();
-    const pinnedFloors = this.protectedFloors(metadata.rounds);
+    round.expectedKey = textKey(round.expected);
+    const pinnedFloors = new Set([round.messageUid]);
     metadata.rounds = boundHistory(metadata.rounds.map(item => item.id === round.id ? compactRound(round) : item), { pinnedFloors });
     const updated = metadata.rounds.find(item => item.id === round.id);
     if (!updated || updated.logOnly) this.runtimeRounds.delete(round.id);
     else this.runtimeRounds.set(round.id, round);
     return true;
   }
+  get pendingSave() {
+    return this.pendingByChat.get(chatKey(this.context())) ?? null;
+  }
+  set pendingSave(pending) {
+    if (pending) this.pendingByChat.set(pending.chatKey, pending);
+    else this.pendingByChat.delete(chatKey(this.context()));
+  }
   loadPendingState() {
+    const pending = new Map();
     try {
-      const value = JSON.parse(sessionStorage.getItem('henge-pending-save-v1') || 'null');
-      if (!value?.chatKey) return null;
-      if ((value.kind === 'batch' || value.kind === 'cleanup') && Array.isArray(value.items)) return value;
-      if (typeof value.text === 'string' || Array.isArray(value.items)) return value;
-      return null;
-    } catch { return null; }
+      const saved = JSON.parse(sessionStorage.getItem('henge-pending-save-v1') || 'null');
+      for (const value of Array.isArray(saved) ? saved : [saved]) {
+        if (value?.chatKey && (typeof value.text === 'string' || Array.isArray(value.items))) pending.set(value.chatKey, value);
+      }
+    } catch { /* Session storage may be unavailable. */ }
+    return pending;
   }
   savePendingState() {
     try {
-      if (!this.pendingSave) sessionStorage.removeItem('henge-pending-save-v1');
-      else {
-        const p = this.pendingSave;
+      const entries = [];
+      for (const p of this.pendingByChat.values()) {
         const serializable = {
           kind: p.kind ?? 'single',
           mode: p.mode ?? 'body',
@@ -405,6 +469,7 @@ export class RevisionController {
             floorLabel: it.floorLabel,
             hadSwipes: Boolean(it.hadSwipes),
             swipeText: it.swipeText,
+            swipeLength: it.swipeLength,
             hadTokenCount: Boolean(it.hadTokenCount),
             tokenCount: it.tokenCount,
             hadSwipeTokenCount: Boolean(it.hadSwipeTokenCount),
@@ -414,8 +479,10 @@ export class RevisionController {
             oldKeyExtra: it.oldKeyExtra,
           })) : undefined,
         };
-        sessionStorage.setItem('henge-pending-save-v1', JSON.stringify(serializable));
+        entries.push(serializable);
       }
+      if (entries.length) sessionStorage.setItem('henge-pending-save-v1', JSON.stringify(entries.length === 1 ? entries[0] : entries));
+      else sessionStorage.removeItem('henge-pending-save-v1');
     } catch {
       this.onChange({ type: 'pending-storage-failed' });
     }
@@ -489,13 +556,12 @@ export class RevisionController {
     const message = this.context().chat[messageId], uid = message.extra?.[KEY]?.id;
     if (!uid) return null;
     const sid = swipeId(message), vKey = messageVersionKey(message, sid);
-    if (!hasConsistentSwipe(message, sid, message.mes)) return null;
     const round = this.history().findLast(item => !item.logOnly && item.messageUid === uid && item.swipeId === sid && item.versionKey === vKey && item.expected === message.mes);
     return round && (this.editable(round) || (round.undo && round.expected === '')) ? round : null;
   }
   assertIdle() {
     if (this.busy) throw new Error('正在保存，请稍候。');
-    if (this.pendingSave) throw new Error('上一笔保存尚未确认，请返回对应聊天并重新确认保存状态。');
+    if (this.pendingSave) throw new Error('这次保存尚未确认，请在面板上方重新确认或恢复酒馆正文。');
   }
   target(round, expected = round?.expected, { allowEmpty = false } = {}) {
     const c = this.context();
@@ -504,7 +570,7 @@ export class RevisionController {
     const messageId = this.locateRound(round, { allowEmpty: allow }), m = c.chat[messageId];
     if (messageId < 0) throw new Error('所选楼层已不存在或身份无法确认，请重新选择该楼层。');
     const sid = swipeId(m);
-    if (sid !== round.swipeId || messageVersionKey(m, sid) !== round.versionKey || m.mes !== expected || !hasConsistentSwipe(m, sid, expected)) {
+    if (sid !== round.swipeId || messageVersionKey(m, sid) !== round.versionKey || m.mes !== expected || !matchesSwipe(m, round.swipeBaseline)) {
       throw new Error('正文或回复版本已变化，请重新检测，避免覆盖你的修改。');
     }
     return m;
@@ -542,7 +608,7 @@ export class RevisionController {
     const role = messageRole(m);
     const sMode = detectSwipeMode(m);
     const sid = swipeId(m), vKey = messageVersionKey(m, sid);
-    if (!hasConsistentSwipe(m, sid, m.mes)) throw new Error('正文与回复版本数据不一致，请先刷新或核对当前消息。');
+    const baseline = swipeBaseline(m, sid);
     const sequence = this.detectionSequence, task = {};
     this.detectionTasks.set(m, task);
     const checkCancelled = () => {
@@ -557,19 +623,13 @@ export class RevisionController {
     const previous = existingUid ? history.findLast(r => r.messageUid === existingUid && r.versionKey === vKey) : null;
     if (auto && previous) {
       if (!previous.logOnly && hasUnappliedManualEdits(previous.groups)) return null;
-      if (!previous.logOnly && previous.engineVersion === ENGINE_VERSION && previous.rulesKey === rKey && previous.scope && scopeKey(previous.scope) === sKey && previous.expected === m.mes) {
+      if (!previous.logOnly && previous.engineVersion === ENGINE_VERSION && previous.rulesKey === rKey && previous.scope && scopeKey(previous.scope) === sKey && previous.expected === m.mes && matchesSwipe(m, previous.swipeBaseline)) {
         if (this.selectedId !== previous.id) { this.selectedId = previous.id; this.onChange(); }
         return null;
       }
       if (previous.logOnly && hasReviewedFingerprints(previous) && previous.engineVersion === ENGINE_VERSION && previous.reviewedRulesKey === rKey && previous.reviewedScopeKey === sKey && previous.expectedKey === textKey(m.mes)) {
         return null;
       }
-    }
-    // Check 10-floor pinned capacity before scanning or mutating any message UID/metadata.
-    const existingRounds = c.chatMetadata?.[KEY]?.rounds ?? [];
-    const pinnedBefore = this.protectedFloors(existingRounds);
-    if (pinnedBefore.size >= 10 && (!existingUid || !pinnedBefore.has(existingUid))) {
-      throw new Error('已有 10 个楼层保留未应用的手工修改或草稿，请先应用或在「记录」页放弃其中至少一层后再检测新楼层。');
     }
     const executionDefault = role === 'user' ? 'review' : settings.ruleExecution;
     const scanGroups = role === 'user' ? (settings.ruleGroups ?? []).map(g => ({ ...g, execution: 'review' })) : settings.ruleGroups;
@@ -580,22 +640,19 @@ export class RevisionController {
     let currentMessageId = -1;
     try { currentMessageId = this.resolveTarget(snapshot.target, { includeUser: allowUser }); } catch { /* Report stale error below. */ }
     const currentMessage = now.chat[currentMessageId];
-    if (chatKey(now) !== snapshot.key || !currentMessage || messageRole(currentMessage) !== snapshot.role || detectSwipeMode(currentMessage) !== snapshot.swipeMode || currentMessage.mes !== snapshot.text || swipeId(currentMessage) !== snapshot.swipe || messageVersionKey(currentMessage, snapshot.swipe) !== snapshot.versionKey || !hasConsistentSwipe(currentMessage, snapshot.swipe, snapshot.text) || scopeKey(this.settings()) !== snapshot.scopeKey || rulesKey(this.settings()) !== snapshot.rules) {
+    if (chatKey(now) !== snapshot.key || !currentMessage || messageRole(currentMessage) !== snapshot.role || detectSwipeMode(currentMessage) !== snapshot.swipeMode || currentMessage.mes !== snapshot.text || swipeId(currentMessage) !== snapshot.swipe || messageVersionKey(currentMessage, snapshot.swipe) !== snapshot.versionKey || !matchesSwipe(currentMessage, baseline) || scopeKey(this.settings()) !== snapshot.scopeKey || rulesKey(this.settings()) !== snapshot.rules) {
       throw new Error('检测期间正文或设置已变化，请重新检测。');
     }
     if (this.busy || this.pendingSave) throw new DetectionCancelledError();
-    const currentUid = currentMessage.extra?.[KEY]?.id ?? null;
-    const pinnedNow = this.protectedFloors(now.chatMetadata?.[KEY]?.rounds ?? []);
-    if (pinnedNow.size >= 10 && (!currentUid || !pinnedNow.has(currentUid))) {
-      throw new Error('已有 10 个楼层保留未应用的手工修改或草稿，请先应用或在「记录」页放弃其中至少一层后再检测新楼层。');
-    }
     currentMessage.extra ??= {};
     currentMessage.extra[KEY] ??= { id: newId() };
     const prior = this.history(), uid = currentMessage.extra[KEY].id;
     const priorVersion = prior.findLast(item => item.messageUid === uid && item.versionKey === vKey);
     round.log = clone(priorVersion?.log ?? []);
-    Object.assign(round, { rulesKey: snapshot.rules, chatKey: chatKey(now), messageId: currentMessageId, messageUid: uid, role: snapshot.role, swipeMode: snapshot.swipeMode, swipeId: sid, versionKey: vKey, version: priorVersion?.version ?? 1 + Math.max(0, ...prior.filter(item => item.messageUid === uid).map(item => item.version ?? 1)), number: (now.chatMetadata[KEY]?.total ?? 0) + 1 });
-    const stored = upsertRound(now.chatMetadata[KEY]?.rounds ?? [], round, { pinnedFloors: pinnedNow });
+    Object.assign(round, { swipeBaseline: baseline, rulesKey: snapshot.rules, chatKey: chatKey(now), messageId: currentMessageId, messageUid: uid, role: snapshot.role, swipeMode: snapshot.swipeMode, swipeId: sid, versionKey: vKey, version: priorVersion?.version ?? 1 + Math.max(0, ...prior.filter(item => item.messageUid === uid).map(item => item.version ?? 1)), number: (now.chatMetadata[KEY]?.total ?? 0) + 1 });
+    round.expectedKey = textKey(round.expected);
+    round.touchedAt = Date.now();
+    const stored = upsertRound(now.chatMetadata[KEY]?.rounds ?? [], round, { pinnedFloors: new Set([uid]) });
     now.chatMetadata[KEY] = { ...now.chatMetadata[KEY], formatVersion: HISTORY_FORMAT_VERSION, total: round.number, rounds: stored };
     this.runtimeRounds.set(round.id, round);
     const retained = new Set(stored.filter(item => !item.logOnly).map(item => item.id));
@@ -610,7 +667,7 @@ export class RevisionController {
   enqueueWrite(operation, key = chatKey(this.context())) {
     const next = this.writeTail.then(() => {
       if (chatKey(this.context()) !== key) throw new DetectionCancelledError();
-      if (this.pendingSave) throw new Error('上一笔保存尚未确认，请返回对应聊天并重新确认保存状态。');
+      if (this.pendingSave) throw new Error('这次保存尚未确认，请在面板上方重新确认或恢复酒馆正文。');
       return operation();
     });
     this.writeTail = next.catch(() => {});
@@ -621,7 +678,6 @@ export class RevisionController {
     try {
       const key = chatKey(this.context());
       await this.enqueueWrite(async () => {
-        for (const round of [...this.runtimeRounds.values()]) this.syncRound(round, { mode: 'draft' });
         const c = this.context();
         await c.saveChat();
         if (chatKey(this.context()) !== key) throw new DetectionCancelledError();
@@ -634,30 +690,6 @@ export class RevisionController {
       this.onChange({ type: 'record-save-failed' });
       throw new Error(`检测记录尚未可靠保存：${error.message}`);
     }
-  }
-  async discardRoundEdits(roundId) {
-    this.assertIdle();
-    const c = this.context();
-    const metadata = c.chatMetadata?.[KEY];
-    const stored = metadata?.rounds?.find(item => item.id === roundId);
-    if (!stored) return false;
-    const clear = groups => {
-      for (const g of groups ?? []) {
-        if (!g || g.applied != null && !((g.manual && g.draft != null) || g.userEdited)) continue;
-        if (g.manual) { g.manual = false; g.draft = null; }
-        g.userEdited = false;
-        g.selected = false;
-      }
-    };
-    clear(stored.groups);
-    const runtime = this.runtimeRounds.get(roundId);
-    if (runtime) clear(runtime.groups);
-    this.runtimeRounds.delete(roundId);
-    const pinnedFloors = this.protectedFloors(metadata.rounds);
-    metadata.rounds = boundHistory(metadata.rounds, { pinnedFloors });
-    await this.persistDraft();
-    this.onChange();
-    return true;
   }
   async confirmPendingSave() {
     if (this.busy) throw new Error('正在处理保存确认，请稍候。');
@@ -707,7 +739,7 @@ export class RevisionController {
           throw new Error(modeLabel === '回滚' ? '服务器仍是旧稿，但本地正文已被外部修改；插件不会覆盖本地正文。' : '检测到本地正文已被其他操作修改，已保留冲突状态；请核对后选择处理方式。');
         }
         if (Array.isArray(msg.swipes)) {
-          if (msg.swipes.length === 0 || !Number.isInteger(sid) || sid < 0) {
+          if (!Number.isInteger(sid) || sid < 0 || sid > msg.swipes.length) {
             pending.status = 'diverged';
             this.savePendingState();
             throw new Error(`${item.floorLabel ?? ''} 回复版本槽位异常，已保留冲突状态。`);
@@ -734,7 +766,7 @@ export class RevisionController {
       let serverData = null;
       if (isMulti) {
         if (!this.verifyBatchSave) throw new Error('当前环境不支持批量保存确认。');
-        serverData = await this.verifyBatchSave(c, pending, pending.expectedMeta, { serverBaseMeta: pending.serverBaseMeta, serverBaseMetaKnown: pending.serverBaseMetaKnown });
+        serverData = await this.verifyBatchSave(c, pending, pending.expectedMeta, { serverBaseMeta: pending.serverBaseMeta, serverBaseMetaKnown: pending.serverBaseMetaKnown, localPreMeta: pending.localPreMeta });
       } else {
         pending.round ??= this.history().find(item => item.id === pending.identity?.id) ?? { chatKey: pending.chatKey, ...pending.identity };
         const mode = pending.mode ?? 'body';
@@ -744,6 +776,8 @@ export class RevisionController {
           serverBaseMetaKnown: pending.serverBaseMetaKnown,
           expectedMeta: pending.expectedMeta,
           hadPersistedUid: pending.items?.[0]?.hadPersistedUid,
+          previousItem: pending.items?.[0],
+          localPreMeta: pending.localPreMeta,
         });
         serverData = res ?? null;
       }
@@ -764,7 +798,7 @@ export class RevisionController {
         msg.mes = item.after;
         if (Array.isArray(msg.swipes)) msg.swipes[item.swipeId] = item.after;
         if (item.messageUid) { msg.extra ??= {}; msg.extra[KEY] ??= {}; msg.extra[KEY].id = item.messageUid; }
-        liveC.updateMessageBlock(liveIndex, msg);
+        safeUpdateMessageBlock(liveC, liveIndex, msg);
       }
       if (isMulti) this.runtimeRounds.clear();
       if (kind === 'cleanup') {
@@ -801,13 +835,13 @@ export class RevisionController {
         const items = pending.items ?? [];
         const resolved = validateAllPhase1(liveC, items, '回滚');
         let clean = true;
-        if (typeof pending.restore === 'function') {
+        if (typeof pending.restore === 'function' && resolved.every(({ item, msg }) => item.liveMessage === msg)) {
           const result = pending.restore();
           if (result === false) clean = false;
         } else if (items.length) {
           for (const { item, msg, liveIndex } of resolved) {
             if (!restoreMessageFields(msg, item.swipeId, item, item.after, { rollbackUid: true })) clean = false;
-            try { liveC.updateMessageBlock(liveIndex, msg); } catch { clean = false; }
+            safeUpdateMessageBlock(liveC, liveIndex, msg);
           }
           const targetMeta = pending.serverBaseMetaKnown ? pending.serverBaseMeta : pending.localPreMeta;
           if (targetMeta === null) delete liveC.chatMetadata[KEY];
@@ -820,7 +854,7 @@ export class RevisionController {
           if (found && found.message.mes === pending.text && swipeId(found.message) === pending.round.swipeId) {
             found.message.mes = pending.before;
             if (Array.isArray(found.message.swipes)) found.message.swipes[pending.round.swipeId] = pending.before;
-            liveC.updateMessageBlock(found.index, found.message);
+            safeUpdateMessageBlock(liveC, found.index, found.message);
           } else if (!found || found.message.mes !== pending.before) {
             clean = false;
           }
@@ -872,7 +906,9 @@ export class RevisionController {
           const found = locateServerMessageForItem(messages, item);
           const localFound = this._resolvePendingTarget(c, item);
           if (found.state === 'missing' || found.state === 'ambiguous' || !localFound) { canAlign = false; break; }
-          if (item.role && messageRole(found.message) !== item.role) { canAlign = false; break; }
+          if ((item.role && messageRole(found.message) !== item.role) ||
+              swipeId(found.message) !== swipeId(localFound.message) ||
+              messageVersionKey(found.message) !== messageVersionKey(localFound.message)) { canAlign = false; break; }
           alignPairs.push({ found, localFound });
         }
       }
@@ -887,7 +923,7 @@ export class RevisionController {
             if (found.message.extra[KEY] !== undefined) { localMsg.extra ??= {}; localMsg.extra[KEY] = clone(found.message.extra[KEY]); }
             else if (localMsg.extra?.[KEY]) delete localMsg.extra[KEY];
           }
-          c.updateMessageBlock(localFound.index, localMsg);
+          safeUpdateMessageBlock(c, localFound.index, localMsg);
         }
       }
       if (!canAlign) {
@@ -903,6 +939,7 @@ export class RevisionController {
           reloaded = true;
         }
       }
+      if (chatKey(this.context()) !== startKey) throw new DetectionCancelledError();
       if (metadata[KEY] === undefined) delete this.context().chatMetadata[KEY];
       else this.context().chatMetadata[KEY] = clone(metadata[KEY]);
       this.runtimeRounds.clear();
@@ -953,7 +990,7 @@ export class RevisionController {
         }
         if (!restoreMessageFields(m, item.swipeId, item, item.after, { rollbackUid })) clean = false;
         const idx = c.chat?.indexOf?.(m);
-        try { c.updateMessageBlock(idx >= 0 ? idx : item.messageId, m); } catch { clean = false; }
+        if (idx >= 0) safeUpdateMessageBlock(c, idx, m);
       }
       if (expectedMeta === null || sameJson(c.chatMetadata?.[KEY] ?? null, expectedMeta)) {
         if (preMeta === null) delete c.chatMetadata[KEY];
@@ -1009,6 +1046,7 @@ export class RevisionController {
         await nowC.saveChat();
         await this.verifySave(nowC, round, round.expected, round.expected, false, {
           mode: 'review-status',
+          localPreMeta,
           serverBaseMeta,
           serverBaseMetaKnown,
           expectedMeta,
@@ -1065,6 +1103,7 @@ export class RevisionController {
   }
   async commit(round, { undo = false, automatic = false, signal, beforeWrite } = {}) {
     this.assertIdle();
+    if (automatic && round?.swipeBaseline != null) return 0;
     const allowEmpty = undo || (round?.expected === '' && Boolean(round?.undo));
     this.target(round, round?.expected, { allowEmpty });
     if (undo ? !this.canUndoRound(round) : !this.editable(round)) throw new Error('这轮结果已过期，请重新检测后再应用。');
@@ -1093,6 +1132,7 @@ export class RevisionController {
       );
       copy.expected = copy.undo.text;
       copy.groups = copy.undo.groups;
+      discardEdits(copy.groups);
       copy.blankLinePatches = copy.undo.blankLinePatches ?? [];
       copy.reviewed = canRestoreReviewed;
       copy.log = [...(copy.log ?? []), ...reversals];
@@ -1146,6 +1186,7 @@ export class RevisionController {
         if (isEditingInDom(round.messageId)) throw new Error('这条消息正在酒馆正文中编辑，请先完成或取消编辑。');
 
         const sid = round.swipeId;
+        if (swipeBaseline(m, sid) === 'ambiguous') throw new Error('无法确定要写入哪条候选回复，请在酒馆选定当前回复。');
         const fieldSnap = snapshotMessageFields(m, sid);
         const localPreMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
         const hadTainted = Boolean(liveC.chatMetadata && Object.hasOwn(liveC.chatMetadata, 'tainted'));
@@ -1181,23 +1222,24 @@ export class RevisionController {
           if (m.extra) delete m.extra.token_count;
           if (m.swipe_info?.[sid]?.extra) delete m.swipe_info[sid].extra.token_count;
           liveC.chatMetadata.tainted = true;
+          copy.swipeBaseline = null;
           Object.assign(round, copy);
           this.syncRound(round, { touched: true, mode: 'commit', expectedPrevKey });
           expectedMeta = clone(liveC.chatMetadata?.[KEY] ?? null);
           const expectedMetaJson = JSON.stringify(expectedMeta);
 
-          liveC.updateMessageBlock(round.messageId, m);
+          safeUpdateMessageBlock(liveC, round.messageId, m);
           const assertStable = () => {
             if (chatKey(this.context()) !== round.chatKey) throw new Error('保存期间聊天已切换，请重新检测。');
             const nowM = this.target(round, copy.expected, { allowEmpty: true });
-            if (nowM !== m || m.mes !== copy.expected || !hasConsistentSwipe(m, sid, copy.expected) || JSON.stringify(this.context().chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
+            if (nowM !== m || m.mes !== copy.expected || !hasStrictSwipe(m, sid, copy.expected) || JSON.stringify(this.context().chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
               throw new Error('保存期间正文发生变化，请重新检测。');
             }
           };
-          await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_EDITED, round.messageId);
+          await safeEmitMessageEvent(liveC, liveC.eventTypes?.MESSAGE_EDITED, round.messageId);
           assertStable();
-          if (liveC.eventTypes.MESSAGE_UPDATED) {
-            await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_UPDATED, round.messageId);
+          if (liveC.eventTypes?.MESSAGE_UPDATED) {
+            await safeEmitMessageEvent(liveC, liveC.eventTypes.MESSAGE_UPDATED, round.messageId);
             assertStable();
           }
 
@@ -1205,6 +1247,8 @@ export class RevisionController {
           await liveC.saveChat();
           await this.verifySave(liveC, round, m.mes, before, false, {
             mode: 'body',
+            previousItem: item,
+            localPreMeta,
             serverBaseMeta,
             serverBaseMetaKnown,
             expectedMeta,
@@ -1303,9 +1347,10 @@ export class RevisionController {
           const sMode = detectSwipeMode(m);
           if (p.role && role !== p.role) throw new Error(`${messageId}# 消息角色已变化，整批未写入，请重新检测。`);
           if (p.swipeMode && sMode !== p.swipeMode) throw new Error(`${messageId}# 回复版本结构已变化，整批未写入，请重新检测。`);
-          if (sid !== p.swipeId || messageVersionKey(m, sid) !== p.versionKey || m.mes !== p.before || !hasConsistentSwipe(m, sid, p.before)) {
+          if (sid !== p.swipeId || messageVersionKey(m, sid) !== p.versionKey || m.mes !== p.before || !matchesSwipe(m, p.swipeBaseline)) {
             throw new Error(`${messageId}# 正文或回复版本已变化，整批未写入，请重新检测。`);
           }
+          if (swipeBaseline(m, sid) === 'ambiguous') throw new Error(`${messageId}# 无法确定要写入哪条候选回复，请在酒馆选定当前回复。`);
           if (isEditingInDom(messageId)) {
             throw new Error(`${messageId}# 正在酒馆正文中编辑，请先完成或取消编辑。`);
           }
@@ -1372,14 +1417,11 @@ export class RevisionController {
           const expectedMetaJson = JSON.stringify(expectedMeta);
 
           for (const item of resolvedItems) {
-            liveC.updateMessageBlock(item.messageId, item.liveMessage);
+            safeUpdateMessageBlock(liveC, item.messageId, item.liveMessage);
           }
           const assertAllStable = () => {
             const nowC = this.context();
             if (chatKey(nowC) !== targetChatKey) throw new Error('保存期间聊天已切换，整批已中止。');
-            if (JSON.stringify(nowC.chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
-              throw new Error('保存期间历史元数据发生变化，整批已中止。');
-            }
             const uidIndex = new Map();
             const dupUids = new Set();
             for (let i = 0; i < (nowC.chat ?? []).length; i++) {
@@ -1394,24 +1436,28 @@ export class RevisionController {
               if (!entry) throw new Error(`${item.floorLabel} 保存期间已不存在，整批已中止。`);
               const nowM = entry.message;
               const nowSid = swipeId(nowM);
-              if (nowM !== item.liveMessage || messageRole(nowM) !== item.role || detectSwipeMode(nowM) !== item.swipeMode || nowSid !== item.swipeId || nowM.mes !== item.after || messageVersionKey(nowM, nowSid) !== item.versionKey || !hasConsistentSwipe(nowM, nowSid, item.after)) {
+              if (nowM !== item.liveMessage || messageRole(nowM) !== item.role || detectSwipeMode(nowM) !== item.swipeMode || nowSid !== item.swipeId || nowM.mes !== item.after || messageVersionKey(nowM, nowSid) !== item.versionKey || !hasStrictSwipe(nowM, nowSid, item.after)) {
                 throw new Error(`${item.floorLabel} 保存期间正文发生变化，整批已中止。`);
               }
             }
           };
           for (const item of resolvedItems) {
-            await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_EDITED, item.messageId);
+            await safeEmitMessageEvent(liveC, liveC.eventTypes?.MESSAGE_EDITED, item.messageId);
             assertAllStable();
-            if (liveC.eventTypes.MESSAGE_UPDATED) {
-              await liveC.eventSource.emit(liveC.eventTypes.MESSAGE_UPDATED, item.messageId);
+            if (liveC.eventTypes?.MESSAGE_UPDATED) {
+              await safeEmitMessageEvent(liveC, liveC.eventTypes.MESSAGE_UPDATED, item.messageId);
               assertAllStable();
             }
           }
 
+          // Compare the entire history once, after all event handlers have run.
+          if (JSON.stringify(this.context().chatMetadata?.[KEY] ?? null) !== expectedMetaJson) {
+            throw new Error('保存期间历史元数据发生变化，整批已中止。');
+          }
           saveStarted = true;
           await liveC.saveChat();
           if (this.verifyBatchSave) {
-            await this.verifyBatchSave(liveC, { items: resolvedItems }, expectedMeta, { serverBaseMeta, serverBaseMetaKnown });
+            await this.verifyBatchSave(liveC, { items: resolvedItems }, expectedMeta, { serverBaseMeta, serverBaseMetaKnown, localPreMeta });
           } else {
             throw new Error('当前环境未配置批量保存校验器。');
           }
@@ -1513,6 +1559,7 @@ export class RevisionController {
           target: { chatKey: batchScan.chatKey, message: section.message, messageUid: section.target.messageUid ?? null, role: section.role ?? section.target?.role ?? null },
           role: section.role ?? section.target?.role ?? null,
           swipeMode: section.swipeMode ?? null,
+          swipeBaseline: section.swipeBaseline,
           includeUser: Boolean(batchScan.includeUser),
           swipeId: section.swipeId,
           versionKey: section.versionKey,
@@ -1578,7 +1625,6 @@ export class RevisionController {
           };
         });
         const existingRounds = liveC.chatMetadata[KEY].rounds ?? [];
-        const pinnedFloors = this.protectedFloors(existingRounds);
         const affectedKeys = new Set(resolvedItems.map(it => `${it.messageUid}:${it.versionKey}`));
         for (const [rid, rr] of [...this.runtimeRounds.entries()]) {
           if (affectedKeys.has(`${rr.messageUid}:${rr.versionKey}`)) this.runtimeRounds.delete(rid);
@@ -1586,7 +1632,7 @@ export class RevisionController {
         liveC.chatMetadata[KEY] = {
           ...liveC.chatMetadata[KEY],
           formatVersion: HISTORY_FORMAT_VERSION,
-          rounds: mergeBatchHistory(existingRounds, batchRecords, { pinnedFloors }),
+          rounds: mergeBatchHistory(existingRounds, batchRecords),
         };
       },
     });
@@ -1654,6 +1700,7 @@ export class RevisionController {
         target: { chatKey: cleanupScan.chatKey, message: section.message, messageUid: section.target?.messageUid ?? null, role: section.role },
         role: section.role,
         swipeMode: section.swipeMode ?? null,
+        swipeBaseline: section.swipeBaseline,
         includeUser: Boolean(cleanupScan.includeUser),
         allowEmpty: res.becomesEmpty,
         swipeId: section.swipeId,
@@ -1723,12 +1770,13 @@ export class RevisionController {
 
 export async function verifyChatSave(c, round, text, before, requireRecord = false, options = {}) {
   const { metadata, messages } = await fetchServerChat(c);
-  const expectedRecord = c.chatMetadata?.[KEY]?.rounds?.find(item => item.id === round.id);
+  const expectedMeta = options.expectedMeta ?? c.chatMetadata?.[KEY];
+  const expectedRecord = expectedMeta?.rounds?.find(item => item.id === round.id);
   const savedRecord = metadata?.[KEY]?.rounds?.find(item => item.id === round.id);
   const recordMatches = Boolean(expectedRecord && savedRecord) &&
     sameJson(savedRecord, expectedRecord) &&
-    sameJson(expectedRecord, compactRound(round)) &&
-    sameJson(metadata?.[KEY], c.chatMetadata?.[KEY]);
+    (options.expectedMeta != null || sameJson(expectedRecord, compactRound(round))) &&
+    sameJson(metadata?.[KEY], expectedMeta);
   if (requireRecord) {
     if (!recordMatches) throw new SaveConflictError('old', '服务器尚未保存这次检测记录或草稿状态。');
     return { metadata, messages };
@@ -1738,7 +1786,9 @@ export async function verifyChatSave(c, round, text, before, requireRecord = fal
   const hasBase = Object.hasOwn(options, 'serverBaseMetaKnown');
   const serverBaseKnown = hasBase ? Boolean(options.serverBaseMetaKnown) : true;
   const serverBaseMeta = hasBase ? options.serverBaseMeta : undefined;
-  const serverMetaMatchesBase = hasBase ? (serverBaseKnown && sameJson(metadata?.[KEY] ?? null, serverBaseMeta ?? null)) : true;
+  const serverMetaMatchesBase = !hasBase || (serverBaseKnown
+    ? sameJson(metadata?.[KEY], serverBaseMeta)
+    : options.localPreMeta !== undefined && sameJson(metadata?.[KEY], options.localPreMeta));
 
   const loc = locateServerMessageForItem(messages, {
     messageUid: round.messageUid,
@@ -1753,13 +1803,13 @@ export async function verifyChatSave(c, round, text, before, requireRecord = fal
   if (loc.state === 'missing') {
     const fallback = messages[round.messageId];
     if (!fallback) throw new SaveConflictError('diverged', '服务器消息已不存在。');
-    const canOldNoUid = !options.hadPersistedUid && !fallback.extra?.[KEY]?.id && (!round.role || messageRole(fallback) === round.role) && (!round.swipeMode || detectSwipeMode(fallback) === round.swipeMode) && swipeId(fallback) === round.swipeId && messageVersionKey(fallback, round.swipeId) === round.versionKey && fallback.mes === before && hasConsistentSwipe(fallback, round.swipeId, before);
+    const canOldNoUid = !options.hadPersistedUid && !fallback.extra?.[KEY]?.id && (!round.role || messageRole(fallback) === round.role) && (!round.swipeMode || detectSwipeMode(fallback) === round.swipeMode) && swipeId(fallback) === round.swipeId && messageVersionKey(fallback, round.swipeId) === round.versionKey && fallback.mes === before && matchesPreviousSwipe(fallback, options.previousItem);
     if (canOldNoUid && serverMetaMatchesBase) throw new SaveConflictError('old', '服务器尚未保存这次修改。');
     throw new SaveConflictError('diverged', '服务器消息身份已变化。');
   }
   const m = loc.message;
   if (loc.state === 'found_no_uid') {
-    const canOldNoUid = !options.hadPersistedUid && m.mes === before && hasConsistentSwipe(m, round.swipeId, before);
+    const canOldNoUid = !options.hadPersistedUid && m.mes === before && matchesPreviousSwipe(m, options.previousItem);
     if (canOldNoUid && serverMetaMatchesBase) throw new SaveConflictError('old', '服务器尚未保存这次修改。');
     throw new SaveConflictError('diverged', '服务器消息身份已变化。');
   }
@@ -1775,7 +1825,7 @@ export async function verifyChatSave(c, round, text, before, requireRecord = fal
   }
 
   if (mode === 'review-status') {
-    if (m.mes !== text || !hasConsistentSwipe(m, sid, text)) {
+    if (m.mes !== text || !matchesSwipe(m, round.swipeBaseline)) {
       throw new SaveConflictError('diverged', '服务器正文已变化。');
     }
     if (recordMatches) return { metadata, messages };
@@ -1784,24 +1834,24 @@ export async function verifyChatSave(c, round, text, before, requireRecord = fal
   }
 
   // mode === 'body'
-  if (m.mes === text && hasConsistentSwipe(m, sid, text)) {
+  if (m.mes === text && hasStrictSwipe(m, sid, text)) {
     if (recordMatches) return { metadata, messages };
     throw new SaveConflictError('diverged', '服务器已保存新正文，但历史记录不一致或缺失。');
   }
-  if (m.mes === before && hasConsistentSwipe(m, sid, before)) {
+  if (m.mes === before && matchesPreviousSwipe(m, options.previousItem)) {
     if (serverMetaMatchesBase) throw new SaveConflictError('old', '服务器仍是另一版正文。');
     throw new SaveConflictError('diverged', '服务器正文仍是旧稿，但历史元数据不一致。');
   }
   throw new SaveConflictError('diverged', '服务器正文或回复版本存在分歧。');
 }
 
-export async function verifyBatchChatSave(c, plan, expectedMeta, { serverBaseMeta, serverBaseMetaKnown = false } = {}) {
+export async function verifyBatchChatSave(c, plan, expectedMeta, { serverBaseMeta, serverBaseMetaKnown = false, localPreMeta } = {}) {
   const { metadata, messages } = await fetchServerChat(c);
   const items = plan?.items ?? [];
   if (!items.length) return { metadata, messages };
   const serverMeta = metadata?.[KEY] ?? null;
   const metaIsExpected = sameJson(serverMeta, expectedMeta ?? null);
-  const metaIsBase = Boolean(serverBaseMetaKnown) && sameJson(serverMeta, serverBaseMeta ?? null);
+  const metaIsBase = serverBaseMetaKnown ? sameJson(serverMeta, serverBaseMeta) : localPreMeta !== undefined && sameJson(serverMeta, localPreMeta);
 
   let allAfter = true, allBefore = true;
   for (const item of items) {
@@ -1820,8 +1870,8 @@ export async function verifyBatchChatSave(c, plan, expectedMeta, { serverBaseMet
     if (sid !== item.swipeId || messageVersionKey(m, sid) !== item.versionKey) {
       throw new SaveConflictError('diverged', `${item.floorLabel ?? ''} 服务器回复版本已变化。`);
     }
-    const isAfter = loc.state === 'found' && m.mes === item.after && hasConsistentSwipe(m, sid, item.after);
-    const isBefore = m.mes === item.before && hasConsistentSwipe(m, sid, item.before);
+    const isAfter = loc.state === 'found' && m.mes === item.after && hasStrictSwipe(m, sid, item.after);
+    const isBefore = m.mes === item.before && matchesPreviousSwipe(m, item);
     if (!isAfter) allAfter = false;
     if (!isBefore) allBefore = false;
     if (!isAfter && !isBefore) {

@@ -1,12 +1,12 @@
 // Main revision dialog shell, panel lifecycle, theming, popovers, and thin event routing.
 import { processed, hasUnappliedManualEdits } from './engine.js';
-import { isDetectionCancelled, chatKey, hasActiveChat, messageVersionKey, swipeId, KEY, isReply, messageRole } from './controller.js';
+import { isDetectionCancelled, chatKey, hasActiveChat, isReply, messageRole } from './controller.js';
 import { isLegacyRule } from './rule-editor.js';
 import { ruleCountText, characterRuleCountText, renderRulesMoreMenu, renderBodyPresetMenu } from './rules-view.js';
 import { listBodyPresets } from './body-presets.js';
 import { button, icon, dismissActions, createSubmodal, renderChangeLog } from './ui-primitives.js';
 import { createLauncher, syncLauncherTheme, syncLauncherBadge } from './ui-launcher.js';
-import { DRAFT_STORAGE_KEY, loadReviewDrafts, saveReviewDrafts, matchDraftForRound, storeEditDraft } from './ui-drafts.js';
+import { changedInput, discardEdits } from './ui-drafts.js';
 import {
   renderReviewPanel, renderModeButton, reviewSelectionState, renderReviewFooter, renderReviewRow,
   refreshReviewRows, updateReviewSelection, refreshReviewEditor, finishReviewEdit,
@@ -59,9 +59,6 @@ export class RevisionUI {
     this.batchSelectionMap = null;
     this.screen = 'review';
     this.edit = null;
-    this.draftStorageKey = DRAFT_STORAGE_KEY;
-    this.drafts = new Map();
-    this.loadDrafts();
     this.ruleId = null;
     this.ruleFilters = { search: '' };
     this.ruleDeleteMode = false;
@@ -98,10 +95,6 @@ export class RevisionUI {
     this.sourceDraft = null;
     this.onMainClosed = () => {};
     this.onPluginAvailabilityChange = () => {};
-
-    if (this.c && typeof this.c === 'object') {
-      this.c.getProtectedDraftFloors = () => this.protectedDraftFloors();
-    }
 
     this.dialog = document.createElement('dialog');
     this.dialog.id = 'tr-root';
@@ -197,7 +190,7 @@ export class RevisionUI {
     });
     this.dialog.addEventListener('cancel', e => {
       if (this.openMenu) { e.preventDefault(); this.closePopoverMenu(true); return; }
-      if (this.hasUnappliedBatchEdits() && !globalThis.confirm('当前批量审查还有未应用的手工修改，关闭面板会清空这些修改，确定关闭吗？')) {
+      if (!this.confirmLeaveReview('关闭面板')) {
         e.preventDefault();
       }
     });
@@ -285,77 +278,26 @@ export class RevisionUI {
   launcherTheme() { syncLauncherTheme(this.launcher, this.dialog, this.c.settings()); }
   isMainOpen() { return Boolean(this.dialog.open); }
 
-  loadDrafts() { this.drafts = loadReviewDrafts(this.draftStorageKey); }
-  saveDrafts() { saveReviewDrafts(this.drafts, this.draftStorageKey, msg => this.say(msg, true)); }
-  draftFor(round, groupId) { return matchDraftForRound(this.drafts, round, groupId); }
-  storeEdit() { storeEditDraft(this.drafts, this.panelRound(), this.edit, this.draftStorageKey, msg => this.say(msg, true)); }
-
-  protectedDraftFloors() {
-    const floors = new Set();
-    const ctx = this.c?.context?.();
-    if (!ctx || !this.drafts?.size) return floors;
-    const key = chatKey(ctx);
-    const history = this.c.history?.() ?? [];
-    for (const d of this.drafts.values()) {
-      if (d.chatKey !== key || !d.messageUid) continue;
-      const round = history.find(item => item.id === d.roundId);
-      if (round && !round.logOnly && this.draftFor(round, d.groupId)) floors.add(d.messageUid);
-    }
-    return floors;
-  }
-
-  findPendingEditsForMessage(message) {
-    const result = { hasDraft: false, hasManual: false, round: null };
-    if (!message) return result;
-    const ctx = this.c?.context?.();
-    if (!ctx) return result;
-    const key = chatKey(ctx);
-    const uid = message.extra?.[KEY]?.id ?? null;
-    const sid = swipeId(message);
-    const vKey = messageVersionKey(message, sid);
-    const history = this.c.history?.() ?? [];
-    const round = uid ? history.findLast(item => !item.logOnly && item.messageUid === uid && item.versionKey === vKey) : null;
-    if (round) {
-      result.round = round;
-      if (this.drafts?.size && round.groups?.some(g => this.draftFor(round, g.id))) result.hasDraft = true;
-      if (hasUnappliedManualEdits(round.groups)) result.hasManual = true;
-    }
-    if (this.edit && round && this.edit.roundId === round.id) result.hasDraft = true;
-    if (uid && this.drafts?.size && !result.hasDraft && round && !round.logOnly) {
-      for (const d of this.drafts.values()) {
-        if (d.chatKey === key && d.messageUid === uid && d.roundId === round.id && this.draftFor(round, d.groupId)) {
-          result.hasDraft = true;
-          break;
-        }
-      }
-    }
-    return result;
+  hasSingleEdits() {
+    const round = this.panelRound();
+    return changedInput(this.edit, round?.groups?.[this.edit?.groupId]) || hasUnappliedManualEdits(round?.groups);
   }
 
   hasProtectedFloorEdits(message) {
-    return this.getPendingEditsForTarget(message).hasAny;
+    return this.panelTarget?.message === message && this.hasSingleEdits();
   }
 
-  getPendingEditsForTarget(message) {
-    const st = this.findPendingEditsForMessage(message);
-    let hasBatchDraft = false;
-    let hasBatchManual = false;
-    const bs = this.batchSession;
-    if (bs?.scan && message) {
-      const uid = message.extra?.[KEY]?.id ?? null;
-      for (const section of bs.scan.sections ?? []) {
-        const matches = (uid && section.target?.messageUid === uid) || section.message === message;
-        if (!matches) continue;
-        if (bs.edit?.sectionId === section.id) hasBatchDraft = true;
-        if (hasUnappliedManualEdits(section.groups)) hasBatchManual = true;
-      }
-    }
-    return {
-      ...st,
-      hasBatchDraft,
-      hasBatchManual,
-      hasAny: Boolean(st.hasDraft || st.hasManual || hasBatchDraft || hasBatchManual),
-    };
+  confirmLeaveReview(action) {
+    if (!this.hasSingleEdits() && !this.hasUnappliedBatchEdits()) return true;
+    return globalThis.confirm(`${action}会放弃本次尚未应用的手改。继续吗？`);
+  }
+
+  clearSingleEdits() {
+    const round = this.panelRound();
+    discardEdits(round?.groups);
+    discardEdits(round?.undo?.groups);
+    this.edit = null;
+    this.reviewSelection = null;
   }
 
   hasUnappliedBatchEdits() {
@@ -363,6 +305,7 @@ export class RevisionUI {
   }
 
   handlePluginDisabled() {
+    this.clearSingleEdits();
     this.closePopoverMenu(false);
     resetBatchSession(this);
     resetCleanupSession(this);
@@ -403,10 +346,11 @@ export class RevisionUI {
       this.cleanupSession.snapshotDirty = true;
     }
     this.cleanupNotice = null;
+    this.panelTarget = null;
     this.panelRoundId = null;
   }
 
-  panelRound() { return this.c.history().find(round => round.id === this.panelRoundId) ?? null; }
+  panelRound() { return this.panelRoundId ? this.c.history().find(round => round.id === this.panelRoundId) ?? null : null; }
   targetFloor() {
     try { return this.panelTarget ? this.c.resolveTarget(this.panelTarget, { allowEmpty: true }) : null; }
     catch { return null; }
@@ -419,6 +363,7 @@ export class RevisionUI {
     return this.c.captureTarget(messageId, { allowUndoable: allowEmpty, includeUser });
   }
   endPanelSession() {
+    this.clearSingleEdits();
     this.panelEpoch++;
     this.panelDetection?.abort();
     this.panelTarget = null;
@@ -434,6 +379,7 @@ export class RevisionUI {
   }
   resetChat() {
     this.endPanelSession();
+    this.c.runtimeRounds?.clear();
     this.c.resetBaseline?.();
     this.say('');
     this.expandedRoundId = null;
@@ -473,11 +419,13 @@ export class RevisionUI {
 
   syncFloorWheelState(wheel, activeIdx) {
     if (!wheel) return;
-    wheel.querySelectorAll('.tr-wheel-item').forEach(item => {
+    const items = wheel.querySelectorAll('.tr-wheel-item');
+    items.forEach(item => {
       const idx = Number(item.dataset.wheelIndex);
       const dist = Math.abs(idx - activeIdx);
-      item.dataset.wheelDist = String(Math.min(3, dist));
-      item.setAttribute('aria-selected', String(idx === activeIdx));
+      const next = String(Math.min(3, dist));
+      if (item.dataset.wheelDist !== next) item.dataset.wheelDist = next;
+      if (dist === 0 || item.getAttribute?.('aria-selected') === 'true') item.setAttribute('aria-selected', String(idx === activeIdx));
     });
   }
 
@@ -580,6 +528,7 @@ export class RevisionUI {
         wheel.addEventListener('scroll', () => {
           if (this.openMenu !== menuState) return;
           const idx = Math.max(0, Math.min(floorIds.length - 1, Math.round(wheel.scrollTop / rowHeight)));
+          if (idx === menuState.activeIdx) return;
           menuState.activeIdx = idx;
           menuState.pendingFloorId = floorIds[idx];
           this.syncFloorWheelState(wheel, idx);
@@ -657,10 +606,7 @@ export class RevisionUI {
 
   async switchReviewFloor(messageId) {
     this.c.assertIdle();
-    const currentRound = this.panelRound();
-    if (this.edit || (currentRound && currentRound.groups?.some(g => this.draftFor(currentRound, g.id)))) {
-      throw new Error('这句还有未完成的编辑，请先完成或取消编辑，再切换楼层。');
-    }
+    if (!this.confirmLeaveReview('切换楼层')) return;
     const msg = this.c.context()?.chat?.[messageId];
     const includeUser = Boolean(this.c.includeUserFor?.('single'));
     const targetOk = this.c.isInspectableMessage
@@ -668,8 +614,8 @@ export class RevisionUI {
       : (this.c.isInspectableReply ? this.c.isInspectableReply(msg) : isReply(msg));
     if (!targetOk) throw new Error('所选楼层已不存在或不可检测。');
     const target = this.c.captureTarget(messageId, { allowUndoable: true, includeUser });
+    this.clearSingleEdits();
     this.panelTarget = target;
-    this.edit = null;
     this.say('');
     const reusable = this.c.freshRound(target);
     if (reusable) {
@@ -685,18 +631,8 @@ export class RevisionUI {
 
   async detectPanelTarget({ skipManualConfirm = false } = {}) {
     this.c.assertIdle();
-    const curRound = this.panelRound();
-    if (this.edit || curRound?.groups?.some(g => this.draftFor(curRound, g.id))) {
-      throw new Error('这句还有未完成的编辑，请先完成或取消编辑，再重新检测。');
-    }
-    const msg = this.panelTarget?.message;
-    if (msg) {
-      const pending = this.findPendingEditsForMessage(msg);
-      if (pending.hasDraft) throw new Error('这句还有未完成的编辑，请先完成或取消编辑，再重新检测。');
-      if (!skipManualConfirm && pending.hasManual && !globalThis.confirm('该楼层还有未应用的手工修改，重新检测会覆盖这些修改，确定继续吗？')) {
-        return null;
-      }
-    }
+    if (!skipManualConfirm && !this.confirmLeaveReview('重新检测')) return null;
+    this.clearSingleEdits();
     this.panelDetection?.abort();
     const detection = new AbortController();
     this.panelDetection = detection;
@@ -724,30 +660,11 @@ export class RevisionUI {
     }
   }
   async open(messageId, { force = messageId !== undefined, round = null } = {}) {
-    // Check target pending edits BEFORE clearing panelRoundId when force-re-detecting.
-    if (force && messageId !== undefined && this.c.settings().enabled !== false) {
-      const targetMsg = this.c.context()?.chat?.[messageId];
-      const pending = this.findPendingEditsForMessage(targetMsg);
-      if (pending.hasDraft) {
-        if (!this.dialog.open) {
-          this.panelEpoch++;
-          this.returnFocus = document.activeElement;
-          this.scrollLock = { html: document.documentElement.style.overflow, body: document.body.style.overflow };
-          document.documentElement.style.overflow = 'hidden'; document.body.style.overflow = 'hidden';
-          this.dialog.showModal();
-        }
-        this.screen = 'review';
-        this.reviewMode = 'single';
-        if (pending.round) { this.panelTarget = this.targetForRound(pending.round); this.panelRoundId = pending.round.id; }
-        this.render();
-        this.say('该楼层还有未完成的编辑，请先完成或取消编辑，再重新检测。', true);
-        return;
-      }
-      if (pending.hasManual && !globalThis.confirm('该楼层还有未应用的手工修改，重新检测会覆盖这些修改，确定继续吗？')) {
-        return;
-      }
+    if (this.dialog.open && !this.confirmLeaveReview('切换审阅内容')) return;
+    if (this.dialog.open) {
+      this.clearSingleEdits();
+      resetBatchSession(this);
     }
-
     const opening = !this.dialog.open;
     if (opening) {
       this.panelEpoch++;
@@ -759,6 +676,15 @@ export class RevisionUI {
       this.dialog.showModal();
     }
     this.viewport();
+    if (opening && this.c.pendingSave && !this.c.busy) {
+      const epoch = this.panelEpoch;
+      this.say('正在核对上次保存……');
+      try {
+        const result = await this.c.confirmPendingSave();
+        if (result?.status === 'saved') this.onBatchPendingConfirmed(result);
+      } catch { /* The banner below provides recovery actions if still unresolved. */ }
+      if (this.panelEpoch !== epoch || !this.dialog.open) return;
+    }
     this.screen = this.c.settings().enabled === false ? 'settings' : 'review';
     this.reviewMode = 'single';
     this.edit = null;
@@ -792,11 +718,7 @@ export class RevisionUI {
       }
     }
     this.render();
-    if (!force && this.panelRound()) {
-      const draft = this.panelRound().groups.map(g => this.draftFor(this.panelRound(), g.id)).find(Boolean);
-      if (draft) { this.edit = draft; this.render(); }
-    }
-    if (this.c.settings().enabled !== false && this.panelTarget && (force || !this.panelRound())) {
+    if (!this.c.pendingSave && this.c.settings().enabled !== false && this.panelTarget && (force || !this.panelRound())) {
       const msg = this.panelTarget.message;
       const includeUser = Boolean(this.c.includeUserFor?.('single'));
       if (!isReply(msg) && !(includeUser && msg?.is_user && !msg?.is_system && typeof msg?.mes === 'string' && msg.mes.trim()) && this.c.hasUndoableRound?.(msg, { includeUser: true })) return;
@@ -958,7 +880,7 @@ export class RevisionUI {
     }
 
     if (data.action === 'close') {
-      if (this.hasUnappliedBatchEdits?.() && !globalThis.confirm('当前批量审查还有未应用的手工修改，关闭面板会清空这些修改，确定关闭吗？')) return;
+      if (!this.confirmLeaveReview('关闭面板')) return;
       this.dialog.close();
       return;
     }
@@ -1011,13 +933,11 @@ export class RevisionUI {
       if (nextMode === 'batch' && !this.capabilities?.batchReview) return;
       if (nextMode === 'cleanup' && !this.capabilities?.cleanup) return;
       if (nextMode === this.reviewMode) return;
-      if (this.reviewMode === 'single') {
-        const curRound = this.panelRound();
-        if (this.edit || (curRound && curRound.groups?.some(g => this.draftFor(curRound, g.id)))) {
-          throw new Error('这句还有未完成的编辑，请先完成或取消编辑，再切换模式。');
-        }
-      } else if (this.reviewMode === 'batch' && this.batchSession?.edit) {
-        throw new Error('这句还有未完成的编辑，请先完成或取消编辑，再切换模式。');
+      if (!this.confirmLeaveReview('切换模式')) return;
+      if (this.reviewMode === 'single') this.clearSingleEdits();
+      if (this.reviewMode === 'batch') {
+        this.batchSession.edit = null;
+        for (const section of this.batchSession.scan?.sections ?? []) discardEdits(section.groups);
       }
       this.reviewMode = nextMode;
       this.say('');
@@ -1025,6 +945,14 @@ export class RevisionUI {
         loadBatchSnapshot(this);
       } else if (nextMode === 'cleanup' && !this.cleanupSession.snapshot && this.cleanupSession.phase === 'setup') {
         loadCleanupSnapshot(this);
+      }
+      if (nextMode === 'single' && this.panelTarget && !this.c.pendingSave) {
+        const current = this.c.freshRound(this.panelTarget);
+        this.panelRoundId = current?.id ?? null;
+        if (!current && (this.targetFloor() ?? -1) >= 0 && this.panelTarget.message?.mes?.trim()) {
+          await this.detectPanelTarget();
+          return;
+        }
       }
       this.render();
       return;

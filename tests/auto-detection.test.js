@@ -274,3 +274,17 @@ test('auto-detection skips reviewed logOnly floors and protects recoverable draf
   assert.equal(f2.ctx.chat[0].mes, '他极其疲惫。');
   assert.equal(saveCalls2, 0);
 });
+
+test('a stale swipe still gets a review after generation but automatic writes wait for manual approval', async () => {
+  const f = fixture();
+  f.c.settings().rules = [{ id: 'auto', kind: 'regex', find: '/极其/g', action: 'delete', remove: true, execution: 'auto' }];
+  f.ctx.chat[0].swipes[0] = '旧版。';
+  f.emit('CHARACTER_MESSAGE_RENDERED', 0);
+  await f.flush();
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.opens(), 1);
+  assert.equal(f.ctx.chat[0].mes, '他极其疲惫。');
+  assert.deepEqual(f.ctx.chat[0].swipes, ['旧版。']);
+  await f.c.commit(f.c.current());
+  assert.deepEqual(f.ctx.chat[0].swipes, ['他疲惫。']);
+});

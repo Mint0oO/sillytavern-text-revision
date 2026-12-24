@@ -1,6 +1,7 @@
 // History is grouped by message identity and source version. A detection run is
 // not a new history slot, and candidate arrays never belong in persisted data.
-import { hasUnappliedManualEdits, newId, scopeKey } from './engine.js';
+import { discardEdits } from './ui-drafts.js';
+import { newId, scopeKey } from './engine.js';
 export const HISTORY_FORMAT_VERSION = 2;
 export const utf8Bytes = value => new TextEncoder().encode(JSON.stringify(value)).length;
 export function textKey(input) {
@@ -55,6 +56,8 @@ export function hasReviewedFingerprints(record) {
 
 export function compactRound(round) {
   const copy = structuredClone(round);
+  discardEdits(copy.groups, { legacy: false });
+  discardEdits(copy.undo?.groups, { legacy: false });
   if (typeof copy.base === 'string') copy.baseKey = textKey(copy.base);
   if (typeof copy.expected === 'string') copy.expectedKey = textKey(copy.expected);
   delete copy.base;
@@ -133,15 +136,6 @@ export function restoreUndoGroups(groups, patches) {
 const floorKey = round => round.messageUid || `missing:${round.id}`;
 const newest = (a, b) => (b.touchedAt ?? b.time ?? 0) - (a.touchedAt ?? a.time ?? 0);
 
-export function pinnedFloorKeys(rounds = [], extraPinned = new Set()) {
-  const pinned = new Set();
-  for (const key of extraPinned ?? []) if (key) pinned.add(key);
-  for (const round of rounds ?? []) {
-    if (!round?.logOnly && hasUnappliedManualEdits(round?.groups)) pinned.add(floorKey(round));
-  }
-  return pinned;
-}
-
 export function boundHistory(rounds, { pinnedFloors = new Set() } = {}) {
   const floors = new Map();
   for (const round of rounds) {
@@ -154,10 +148,9 @@ export function boundHistory(rounds, { pinnedFloors = new Set() } = {}) {
     .sort((a, b) => newest(latestOf(a[1]), latestOf(b[1])))
     .map(([key]) => key);
 
-  const pinned = pinnedFloorKeys(rounds, pinnedFloors);
   const fullFloorKeys = new Set();
   for (const key of orderedKeys) {
-    if (pinned.has(key)) fullFloorKeys.add(key);
+    if (pinnedFloors.has(key)) fullFloorKeys.add(key);
   }
   const fullTarget = Math.max(10, fullFloorKeys.size);
   for (const key of orderedKeys) {
@@ -213,7 +206,7 @@ export function migrateRounds(legacy = []) {
 export function upsertRound(rounds, round, options = {}) {
   const oldIndex = rounds.findIndex(item => floorKey(item) === floorKey(round) && item.versionKey === round.versionKey);
   const previous = rounds[oldIndex];
-  const next = { ...round, log: previous?.log ? structuredClone(previous.log) : round.log, touchedAt: Date.now() };
+  const next = { ...round, log: previous?.log ? structuredClone(previous.log) : round.log, touchedAt: round.touchedAt ?? Date.now() };
   const output = [...rounds];
   if (oldIndex >= 0) output.splice(oldIndex, 1);
   output.push(next);

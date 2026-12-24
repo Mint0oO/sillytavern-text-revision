@@ -216,7 +216,7 @@ export function proposal(group) {
   return text;
 }
 export const ready = g => !g.kept && proposal(g) !== (g.applied ?? g.original);
-export const hasUnappliedManualEdits = (groups = []) => (groups ?? []).some(g => ((g.manual && g.draft != null) || g.userEdited) && ready(g));
+export const hasUnappliedManualEdits = (groups = []) => (groups ?? []).some(g => Boolean(g.beforeEdit) || (((g.manual && g.draft != null) || g.userEdited) && ready(g)));
 export const processed = round => round.groups.reduce((n, g) => n + g.matches.filter(m => m.done).length, 0);
 
 const overlaps = (a, b) => a.start < b.end && b.start < a.end;
@@ -465,7 +465,10 @@ export function applySelected(round, { automatic = false, collapseBlankLines = f
     group.selected = false;
     for (const m of group.matches) if (group.manual || changes.includes(m)) { m.done = true; m.appliedValue = replacement(m); }
     if (automatic) group.selected = ready(group);
-    if (!automatic || !ready(group)) group.userEdited = false;
+    if (!automatic || !ready(group)) {
+      group.userEdited = false;
+      delete group.beforeEdit;
+    }
   }
   round.expected = rebuild(round, { collapseBlankLines });
   return groups.length;

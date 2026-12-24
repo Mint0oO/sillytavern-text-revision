@@ -9,8 +9,9 @@ import {
   toggleBatchSkipReviewed, toggleBatchFloor, summarizeBody, formatFloorRangeLabel,
   scanBatchFloors, allBatchGroups, batchSectionSelectionState,
 } from '../batch-scan.js';
+import { stageEdit } from '../ui-drafts.js';
 import { renderBatchSetup, renderBatchReview } from '../batch-view.js';
-import { finalizeBatchCommit, createEmptyBatchSession } from '../ui-batch-panel.js';
+import { applyBatchChanges, finalizeBatchCommit, createEmptyBatchSession, hasUnappliedBatchEdits } from '../ui-batch-panel.js';
 
 function makeBatchFixture(texts, { rules, scope } = {}) {
   let disk = null;
@@ -445,4 +446,45 @@ test('verifyBatchChatSave classifies all 6 read-back states accurately', async t
   // 6. Third-party text -> diverged
   serverReply = [{ chat_metadata: { [KEY]: expectedMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '第三方修改', 'g1'), msg(2, 'u2', '乙冷静。', 'g2')];
   await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'diverged');
+});
+
+test('batch can apply its own edits to a hidden floor with stale swipe, then undo', async () => {
+  const f = makeBatchFixture(['开场白。', '甲极其安静。', '乙极度疲惫。']);
+  const m = f.ctx.chat[1], before = m.mes;
+  m.swipes = ['过时副本', '另一回复'];
+  const snapshot = inspectBatchFloors(f.ctl);
+  const scan = await scanBatchFloors(f.ctl, snapshot, createInitialBatchSelection(snapshot));
+  stageEdit(scan.sections[0].groups[0], '甲推门进来。');
+  const ui = {
+    c: f.ctl, batchSession: { ...createEmptyBatchSession(), scan, snapshot },
+    hasProtectedFloorEdits: () => true, panelRound: () => null, render() {}, say() {},
+  };
+  const prev = globalThis.document;
+  const rendered = [];
+  globalThis.document = {
+    getElementById: () => ({ querySelector: sel => sel.includes('mesid="2"') }),
+    querySelector: () => null,
+  };
+  f.ctx.updateMessageBlock = i => { rendered.push(i); throw new TypeError('getAttribute'); };
+  f.ctx.eventSource.emit = async () => { throw new Error('host event'); };
+  try {
+    assert.equal(hasUnappliedBatchEdits(ui), true);
+    m.swipes[0] = '其他操作改写';
+    await assert.rejects(applyBatchChanges(ui), /正文或回复版本已变化/);
+    assert.equal(f.saveCalls(), 0);
+    m.swipes[0] = '过时副本';
+    await applyBatchChanges(ui);
+    assert.deepEqual(rendered, [2]);
+    assert.equal(f.saveCalls(), 1);
+    assert.equal(f.verifyCalls(), 1);
+    assert.equal(hasUnappliedBatchEdits(ui), false);
+    assert.deepEqual(m.swipes, ['甲推门进来。', '另一回复']);
+    await applyBatchChanges(ui, true);
+    assert.deepEqual(m.swipes, [before, '另一回复']);
+    assert.equal(hasUnappliedBatchEdits(ui), false);
+    assert.equal(f.ctl.pendingSave, null);
+  } finally {
+    if (prev === undefined) delete globalThis.document;
+    else globalThis.document = prev;
+  }
 });

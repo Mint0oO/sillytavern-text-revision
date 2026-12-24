@@ -3,7 +3,7 @@ import { ENGINE_VERSION, newId, normalizeScope, ready, scopeKey, textRanges } fr
 import { scanPrepared } from './scanner.js';
 import { effectiveRules } from './rule-groups.js';
 import { hasReviewedFingerprints, textKey } from './history-store.js';
-import { KEY, chatKey, hasActiveChat, clone, messageRole, detectSwipeMode, isEligibleMessage, swipeId, rulesKey, messageVersionKey, hasConsistentSwipe } from './controller.js';
+import { KEY, chatKey, hasActiveChat, clone, messageRole, detectSwipeMode, isEligibleMessage, swipeId, rulesKey, messageVersionKey, swipeBaseline } from './controller.js';
 
 const msgObjTokens = new WeakMap();
 let nextObjTokenSeq = 1;
@@ -385,7 +385,6 @@ export async function scanBatchFloors(c, snapshot, selection, { signal, onProgre
       throw new Error(`${item.floorId}# 已不存在或不可检测，请刷新楼层列表。`);
     }
     const sid = swipeId(item.message);
-    if (!hasConsistentSwipe(item.message, sid, item.message.mes)) throw new Error(`${idx}# 正文与回复版本不一致，请核对后再检测。`);
     const sMode = detectSwipeMode(item.message);
     return {
       key: item.key,
@@ -396,6 +395,7 @@ export async function scanBatchFloors(c, snapshot, selection, { signal, onProgre
       floorId: idx,
       swipeId: sid,
       versionKey: messageVersionKey(item.message, sid),
+      swipeBaseline: swipeBaseline(item.message, sid),
       text: item.message.mes,
       preview: expectedRole === 'user' ? floorPreview(item.message.mes) : summarizeBody(item.message.mes, scope).preview,
     };
@@ -449,6 +449,7 @@ export async function scanBatchFloors(c, snapshot, selection, { signal, onProgre
       target: item.target,
       swipeId: item.swipeId,
       versionKey: item.versionKey,
+      swipeBaseline: item.swipeBaseline,
       count: round.count,
       round,
       groups: round.groups,

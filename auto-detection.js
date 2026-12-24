@@ -1,4 +1,4 @@
-import { chatKey, isReply, swipeId, messageVersionKey, hasConsistentSwipe, isDetectionCancelled } from './controller.js';
+import { chatKey, isReply, swipeId, messageVersionKey, swipeBaseline, isDetectionCancelled } from './controller.js';
 
 class AutoCommitDeferredError extends Error {
   constructor() { super('面板已打开，自动应用已延后。'); this.name = 'AutoCommitDeferredError'; }
@@ -31,8 +31,7 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
     const context = c.context(), messageId = Number(id), message = context.chat[messageId];
     if (!enabled() || messageId !== c.latestReply() || !isReply(message)) return null;
     const sid = swipeId(message);
-    if (!hasConsistentSwipe(message, sid, message.mes)) return null;
-    return { key: chatKey(context), target: c.captureTarget(messageId), message, text: message.mes, swipe: sid, versionKey: messageVersionKey(message, sid), epoch };
+    return { baseline: swipeBaseline(message, sid), key: chatKey(context), target: c.captureTarget(messageId), message, text: message.mes, swipe: sid, versionKey: messageVersionKey(message, sid), epoch };
   };
   const liveId = snapshot => {
     if (!snapshot || snapshot.epoch !== epoch || snapshot.key !== chatKey(c.context()) || !enabled()) return -1;
@@ -40,8 +39,8 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
     try { messageId = c.resolveTarget(snapshot.target, { includeUser: false }); } catch { return -1; }
     const message = c.context().chat[messageId];
     if (!isReply(message)) return -1;
-    const sid = swipeId(message);
-    return messageId === c.latestReply() && message.mes === snapshot.text && sid === snapshot.swipe && messageVersionKey(message, sid) === snapshot.versionKey && hasConsistentSwipe(message, sid, message.mes) ? messageId : -1;
+    const sid = swipeId(message), baseline = swipeBaseline(message, sid);
+    return messageId === c.latestReply() && message.mes === snapshot.text && sid === snapshot.swipe && messageVersionKey(message, sid) === snapshot.versionKey && (baseline === snapshot.baseline || baseline === null) ? messageId : -1;
   };
   const markHandled = snapshot => {
     let messageId = -1;
@@ -91,7 +90,7 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
         round = c.freshRound(snapshot.target);
         if (!round || round.reviewed) { markHandled(snapshot); return; }
       }
-      const needsAutoCommit = Boolean(round.count && !round.reviewed && round.groups?.some(g => !g.kept && !g.manual && g.matches.some(m => !m.done && m.execution === 'auto' && m.value !== null && m.value !== m.old)));
+      const needsAutoCommit = Boolean(round.swipeBaseline == null && round.count && !round.reviewed && round.groups?.some(g => !g.kept && !g.manual && g.matches.some(m => !m.done && m.execution === 'auto' && m.value !== null && m.value !== m.old)));
       if (ui.isMainOpen() && needsAutoCommit) { deferred = { ...snapshot, reveal: true }; readyToShow = null; return; }
       const beforeWrite = () => {
         if (snapshot.epoch !== epoch || !enabled()) throw new AutoCommitDeferredError();

@@ -246,3 +246,13 @@ test('default-emptying floor is auto-unchecked on scan preview', () => {
   assert.equal(scan.sections[0].defaultEmptied, true);
   assert.equal(scan.sections[0].blocks[0].selected, false);
 });
+
+test('cleanup scans current text with an out-of-date alternate and only syncs the selected slot', async () => {
+  const f = makeCleanupFixture(['开场。', '<thinking>内容</thinking>正文。']);
+  const m = f.ctx.chat[1];
+  m.swipes = ['副本', '另一个回复'];
+  const snapshot = inspectCleanupFloors(f.ctl);
+  const scan = scanCleanupFloors(f.ctl, snapshot, createInitialBatchSelection(snapshot));
+  await f.ctl.commitCleanup(scan);
+  assert.deepEqual(m.swipes, ['正文。', '另一个回复']);
+});

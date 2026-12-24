@@ -1,6 +1,7 @@
 // Body-review screen, shared inline revision row/editor, and body-review event handlers.
-import { escapeHTML as esc, inlineHTML, proposal, ready, hasUnappliedManualEdits } from './engine.js';
-import { clone, chatKey, hasActiveChat } from './controller.js';
+import { escapeHTML as esc, inlineHTML, proposal, ready } from './engine.js';
+import { stageEdit, discardEdits } from './ui-drafts.js';
+import { clone, hasActiveChat } from './controller.js';
 import { button, glyph, icon, renderChangeLog } from './ui-primitives.js';
 
 export function renderModeButton(ui, { disabled = false } = {}) {
@@ -34,11 +35,6 @@ function renderReviewBar(ui, { count = 0, fieldCount = 0, floor = -1, floorInter
 export function renderPendingSaveBanner(ui) {
   const pending = ui.c?.pendingSave;
   if (!pending) return '';
-  const ctx = ui.c.context?.();
-  const currentKey = ctx ? chatKey(ctx) : null;
-  if (currentKey !== null && pending.chatKey !== currentKey) {
-    return '<div class="tr-save-pending" role="alert"><span>另一个聊天仍有未确认的保存，请返回对应聊天处理。</span></div>';
-  }
   const items = Array.isArray(pending.items) && pending.items.length
     ? pending.items
     : (typeof pending.text === 'string' ? [{ floorLabel: pending.round?.messageId >= 0 ? `${pending.round.messageId}#` : '本楼层', after: pending.text }] : []);
@@ -48,8 +44,8 @@ export function renderPendingSaveBanner(ui) {
   const msg = pending.status === 'diverged'
     ? '服务器正文发生冲突，请在酒馆中核对。'
     : '保存结果尚未确认，当前修改暂不能继续应用。';
-  const resolveBtn = pending.status === 'diverged' && typeof ui.c.resolvePendingWithServer === 'function'
-    ? button('以服务器正文为准并解除锁定', 'data-action="resolve-pending-server"')
+  const resolveBtn = typeof ui.c.resolvePendingWithServer === 'function'
+    ? button('恢复酒馆正文', 'data-action="resolve-pending-server"')
     : '';
   return `<div class="tr-save-pending" role="alert"><span>${msg}</span><div>${button('重新确认', 'data-action="confirm-save"')}${resolveBtn}</div>${copies}</div>`;
 }
@@ -103,13 +99,6 @@ export function renderReviewPanel(ui) {
   const editable = ui.c.editable(r);
   const canUndo = typeof ui.c.canUndoRound === 'function' ? ui.c.canUndoRound(r) : Boolean(r.undo && editable);
   const floor = ui.c.locateRound(r, { allowEmpty: r.expected === '' && Boolean(r.undo) });
-  const stale = [...(ui.drafts?.values() ?? [])].filter(d => d.chatKey === r.chatKey && d.messageUid === r.messageUid && !ui.draftFor(r, d.groupId));
-  const staleDrafts = stale.length
-    ? `<details class="tr-stale-drafts"><summary>${stale.length} 份旧草稿需人工核对</summary>${stale.map(d => `<div class="tr-stale-draft-item"><label>旧草稿<textarea readonly rows="3">${esc(d.text)}</textarea></label>${button('放弃此旧草稿', `data-action="discard-stale-draft" data-draft-key="${esc(d.key)}"`)}</div>`).join('')}</details>`
-    : '';
-  const uneditableEdits = !editable && hasUnappliedManualEdits(r.groups)
-    ? `<div class="tr-save-pending"><span>当前记录已不可编辑，但仍有未应用的手改内容占用保护容量。</span>${button('放弃未应用手改', `data-action="discard-round-edits" data-round-id="${esc(r.id)}"`)}<details><summary>复制未应用手改</summary>${r.groups.filter(g => ((g.manual && g.draft != null) || g.userEdited) && ready(g)).map(g => `<textarea readonly rows="2">${esc(proposal(g))}</textarea>`).join('')}</details></div>`
-    : '';
   const recordFailure = ui.c.recordSaveError ? `<div class="tr-save-pending">检测记录尚未可靠保存。${button('重试保存记录', 'data-action="retry-record-save"')}</div>` : '';
   const barHtml = renderReviewBar(ui, {
     count: r.count,
@@ -121,7 +110,7 @@ export function renderReviewPanel(ui) {
     scanLabel: '重新检测',
     scanDisabled: false,
   });
-  ui.body(`${pendingHtml}${barHtml}${recordFailure}${uneditableEdits}${staleDrafts}${!editable && !canUndo ? `<p class="tr-meta">${floor < 0 ? '所选楼层已不存在或身份无法确认，请重新选择该楼层。' : '正文或检测范围已变化，请重新检测。'}</p>` : ''}<div class="tr-rows">${r.groups.map(g => ui.row(g, editable)).join('') || `<p class="tr-empty">${esc(r.notice || '未发现匹配的问题。')}</p>`}</div>`);
+  ui.body(`${pendingHtml}${barHtml}${recordFailure}${!editable && !canUndo ? `<p class="tr-meta">${floor < 0 ? '所选楼层已不存在或身份无法确认，请重新选择该楼层。' : '正文或检测范围已变化，请重新检测。'}</p>` : ''}<div class="tr-rows">${r.groups.map(g => ui.row(g, editable)).join('') || `<p class="tr-empty">${esc(r.notice || '未发现匹配的问题。')}</p>`}</div>`);
   if (r.log?.length) ui.dialog.querySelector('.tr-main')?.insertAdjacentHTML('beforeend', renderChangeLog(r.log));
   ui.reviewFooter(r, editable);
 }
@@ -195,26 +184,16 @@ export function refreshReviewEditor(ui) {
   const g = ui.panelRound().groups[ui.edit.groupId];
   ui.edit.text = proposal({ ...g, kept: false, matches: ui.edit.matches, manual: false });
   ui.edit.expanded = true;
-  ui.storeEdit();
   ui.refreshReviewRows(ui.panelRound(), [g.id]);
 }
 
 export async function finishReviewEdit(ui, text = ui.edit.text) {
   const r = ui.panelRound(); ui.c.target(r);
   const g = r.groups[ui.edit.groupId];
-  g.matches = clone(ui.edit.matches);
-  g.manual = false;
-  g.kept = false;
-  g.manual = text !== proposal(g);
-  g.draft = text;
-  g.userEdited = true;
-  g.selected = ready(g);
-  ui.drafts.delete(ui.edit.key);
-  ui.saveDrafts();
+  stageEdit(g, text, ui.edit.matches);
   ui.edit = null;
+  ui.say('');
   ui.refreshReviewRows(r, [g.id]);
-  ui.badge();
-  await ui.c.persistDraft();
 }
 
 export async function handleReviewClick(ui, data, b, e) {
@@ -232,21 +211,21 @@ export async function handleReviewClick(ui, data, b, e) {
     const r = ui.panelRound(), id = Number(data.quickGroup), g = r?.groups[id];
     ui.c.target(r); ui.c.assertIdle();
     if (!g || !ui.c.editable(r)) throw new Error('正文或检测范围已变化，请重新检测。');
-    if (ui.edit && ui.edit.groupId !== id) throw new Error('请先完成或取消当前编辑。');
-    if (data.quick === 'restore') { g.kept = true; g.manual = false; g.draft = null; g.userEdited = false; g.selected = false; g.matches.forEach(m => { m.done = true; }); }
-    else if (data.quick === 'delete') { g.kept = false; g.manual = true; g.draft = ''; g.userEdited = true; g.selected = true; }
+    if (ui.edit && ui.edit.groupId !== id) await ui.finishEdit();
+    if (data.quick === 'restore') { discardEdits([g]); g.kept = true; g.manual = false; g.draft = null; g.userEdited = false; g.selected = false; g.matches.forEach(m => { m.done = true; }); }
+    else if (data.quick === 'delete') stageEdit(g, '');
     ui.edit = null;
-    ui.refreshReviewRows(r, [id]); ui.badge(); await ui.c.persistDraft();
+    ui.refreshReviewRows(r, [id]);
     return true;
   }
   if (data.edit !== undefined) {
     const r = ui.panelRound(); ui.c.target(r); ui.c.assertIdle();
     const previousId = ui.edit?.groupId;
-    const id = Number(data.edit), g = r.groups[id], key = `${r.id}:${id}`;
-    const protectedFloors = new Set([...ui.drafts.values()].map(d => `${d.chatKey}:${d.messageUid}`));
-    if (!ui.drafts.has(key) && !protectedFloors.has(`${r.chatKey}:${r.messageUid}`) && protectedFloors.size >= 10) throw new Error('已保护 10 个楼层的未完成草稿，请先完成或取消其中一个。');
-    ui.edit = ui.draftFor(r, id) ?? { roundId: r.id, groupId: id, key, text: proposal(g), matches: clone(g.matches), expanded: false };
-    ui.storeEdit(); ui.refreshReviewRows(r, [previousId, id]); ui.dialog.querySelector('#tr-edit').focus();
+    if (ui.edit && previousId !== Number(data.edit)) await ui.finishEdit();
+    const id = Number(data.edit), g = r.groups[id];
+    ui.edit = { roundId: r.id, groupId: id, group: g, text: proposal(g), matches: clone(g.matches), expanded: false };
+    ui.say('');
+    ui.refreshReviewRows(r, [id]); ui.dialog.querySelector('#tr-edit').focus();
     return true;
   }
   if (data.random !== undefined || data.deleteMatch !== undefined) {
@@ -259,23 +238,10 @@ export async function handleReviewClick(ui, data, b, e) {
   if (data.keep !== undefined) {
     const r = ui.panelRound(), g = r.groups[Number(data.keep)];
     g.kept = true; g.userEdited = false; g.selected = false; g.matches.forEach(m => { m.done = true; });
-    ui.drafts.delete(ui.edit?.key); ui.saveDrafts(); ui.edit = null;
-    ui.refreshReviewRows(r, [g.id]); ui.badge(); await ui.c.persistDraft();
-    return true;
-  }
-  if (data.action === 'discard-stale-draft' && data.draftKey) {
-    if (!globalThis.confirm('确定放弃这份旧草稿吗？放弃前建议先复制需要保留的内容。')) return true;
-    ui.drafts.delete(data.draftKey);
-    ui.saveDrafts();
-    ui.render();
-    ui.say('已放弃旧草稿。');
-    return true;
-  }
-  if (data.action === 'discard-round-edits' && data.roundId) {
-    if (!globalThis.confirm('确定放弃这条记录中未应用的手工修改吗？放弃前建议先复制需要保留的内容。')) return true;
-    await ui.c.discardRoundEdits(data.roundId);
-    ui.render();
-    ui.say('已放弃未应用手改并释放容量。');
+    delete g.beforeEdit;
+    g.manual = false; g.draft = null;
+    ui.edit = null;
+    ui.refreshReviewRows(r, [g.id]);
     return true;
   }
   switch (data.action) {
@@ -291,14 +257,19 @@ export async function handleReviewClick(ui, data, b, e) {
       return true;
     }
     case 'resolve-pending-server': {
-      if (!globalThis.confirm('确定以服务器当前正文与历史为准，并解除锁定吗？未保存到服务器的本地修改将不会自动写回。')) return true;
+      if (!globalThis.confirm('恢复酒馆已保存的正文和记录？本次未保存的修改将丢弃。')) return true;
       const res = await ui.c.resolvePendingWithServer();
       ui.onPendingResolved?.(res);
-      ui.render();
-      ui.say(res?.reloaded ? '已按服务器状态重载聊天并解除锁定。请检查最新对话。' : '已同步服务器正文与历史并解除锁定。');
+      if (ui.reviewMode === 'single') await ui.open();
+      else ui.render();
+      ui.say('已恢复酒馆正文。');
       return true;
     }
-    case 'finish-review': await ui.c.finishReview(ui.panelRound()); ui.say('本轮已完成，未应用的内容保留，不再提醒。'); return true;
+    case 'finish-review':
+      if (!ui.confirmLeaveReview('完成审阅')) return true;
+      ui.clearSingleEdits();
+      await ui.c.finishReview(ui.panelRound());
+      ui.say('已完成审阅。'); return true;
     case 'scan-latest': {
       const latest = ui.c.latestEligibleMessage ? ui.c.latestEligibleMessage('single') : ui.c.latestReply();
       if (latest < 0) throw new Error('当前没有可检测的消息。');
@@ -312,7 +283,8 @@ export async function handleReviewClick(ui, data, b, e) {
     }
     case 'cancel-edit': {
       const id = ui.edit.groupId;
-      ui.drafts.delete(ui.edit.key); ui.saveDrafts(); ui.edit = null;
+      ui.edit = null;
+      ui.say('');
       ui.refreshReviewRows(ui.panelRound(), [id]); return true;
     }
     case 'delete-sentence': await ui.finishEdit(''); return true;
@@ -320,9 +292,8 @@ export async function handleReviewClick(ui, data, b, e) {
     case 'apply': ui.say('正在应用并保存……'); await ui.c.commit(ui.panelRound()); ui.say('已应用并确认保存，后续上下文将使用修改稿。'); return true;
     case 'undo': {
       const r = ui.panelRound();
-      if (ui.edit) throw new Error('请先完成或取消当前编辑。');
-      if (r && r.groups?.some(g => ui.draftFor(r, g.id))) throw new Error('本楼层还有未完成的编辑草稿，请先完成或取消编辑。');
-      if (r && hasUnappliedManualEdits(r.groups) && !globalThis.confirm('本轮还有尚未应用的手工修改，撤销会恢复到上次应用前状态，确定继续吗？')) return true;
+      if (!ui.confirmLeaveReview('撤销')) return true;
+      ui.clearSingleEdits();
       ui.say('正在撤销并保存……');
       await ui.c.commit(r, { undo: true });
       ui.say('已撤销上次应用并确认保存。');
@@ -335,8 +306,7 @@ export async function handleReviewClick(ui, data, b, e) {
 export function handleReviewInput(ui, el) {
   if (el.id !== 'tr-edit' || !ui.edit) return false;
   ui.edit.text = el.value;
-  ui.storeEdit();
-  const g = ui.panelRound().groups[ui.edit.groupId];
+  const g = ui.edit.group;
   const preview = ui.dialog.querySelector(`[data-edit-preview="${g.id}"] .tr-sentence`);
   if (preview) preview.innerHTML = inlineHTML({ ...g, kept: false, manual: true, draft: ui.edit.text });
   return true;

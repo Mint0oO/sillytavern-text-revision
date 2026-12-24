@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RevisionUI, renderChangeLog } from '../ui.js';
 import { renderSettingsView } from '../settings-view.js';
-import { saveReviewDrafts, loadReviewDrafts, matchDraftForRound } from '../ui-drafts.js';
+import { stageEdit, changedInput } from '../ui-drafts.js';
 import { RevisionController, KEY } from '../controller.js';
 import { attachMessageButtons, messageIdFromElement } from '../message-buttons.js';
 // IDs in these DOM doubles are numeric; browsers provide the native CSS API.
@@ -197,14 +197,14 @@ test('the panel reads its own round instead of a background-selected round and c
   const ui = Object.assign(Object.create(RevisionUI.prototype), {
     c: { history: () => rounds, selectedId: 'background-latest', detectionSequence: 3 },
     panelRoundId: 'floor-9', panelTarget: { id: 9 }, panelEpoch: 4, detecting: true, panelDetection: new AbortController(),
-    drafts: new Map([['draft', {}]]), edit: { roundId: 'floor-9' }, reviewSelection: {},
+    edit: { roundId: 'floor-9' }, reviewSelection: {},
   });
   assert.equal(ui.panelRound(), rounds[0]);
   ui.endPanelSession();
   assert.equal(ui.panelRoundId, null);
   assert.equal(ui.panelTarget, null);
   assert.equal(ui.detecting, false);
-  assert.equal(ui.drafts.size, 1, 'closing keeps the unfinished draft');
+  assert.equal(ui.edit, null);
   assert.equal(ui.c.detectionSequence, 3, 'closing the panel must not cancel background detection');
   assert.equal(ui.panelDetection.signal.aborted, true);
 });
@@ -247,7 +247,7 @@ test('completed rows use right-edge states without a visible status badge', () =
   assert.doesNotMatch(applied + kept, /tr-row-state|tr-row-has-state/);
 });
 
-test('quick restore and delete actions update the pending group and persist the draft', async () => {
+test('quick restore and delete actions update the pending group without saving the chat', async () => {
   const group = id => ({ id, original: '原句', matches: [{ id: 1, old: '原', value: '新', options: [], done: false }], selected: true, kept: false, manual: false });
   const round = { id: 'round', groups: [group(0), group(1)] };
   const saved = [];
@@ -263,7 +263,7 @@ test('quick restore and delete actions update the pending group and persist the 
   assert.equal(round.groups[1].draft, '');
   assert.equal(round.groups[1].selected, true);
   assert.equal(ui.edit, null);
-  assert.equal(saved.filter(([kind]) => kind === 'persist').length, 2);
+  assert.equal(saved.filter(([kind]) => kind === 'persist').length, 0);
 });
 
 test('a background result cannot replace another floor that is already open', async () => {
@@ -497,21 +497,20 @@ test('floating asymmetric floor wheel uses 45/75 spacers, click shield, and Q1=A
   assert.deepEqual(switched, [3, 0]);
 });
 
-test('saveReviewDrafts persists versionKey and matchDraftForRound rejects mismatched versions', () => {
-  const store = new Map();
-  const prev = globalThis.sessionStorage;
-  globalThis.sessionStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) };
-  try {
-    const drafts = new Map([['r1:0', { key: 'r1:0', roundId: 'r1', groupId: 0, text: '草稿', expanded: false, chatKey: 'c', messageUid: 'u1', swipeId: 0, versionKey: '[0,"v1"]', expected: '原文', rulesKey: 'rk', values: {} }]]);
-    saveReviewDrafts(drafts, 'test-key');
-    const loaded = loadReviewDrafts('test-key');
-    assert.equal(loaded.get('r1:0').versionKey, '[0,"v1"]');
-    const roundBase = { id: 'r1', chatKey: 'c', messageUid: 'u1', swipeId: 0, expected: '原文', rulesKey: 'rk', groups: [{ id: 0, matches: [] }] };
-    assert.ok(matchDraftForRound(loaded, { ...roundBase, versionKey: '[0,"v1"]' }, 0));
-    assert.equal(matchDraftForRound(loaded, { ...roundBase, versionKey: '[0,"v2"]' }, 0), null);
-  } finally {
-    if (prev === undefined) delete globalThis.sessionStorage; else globalThis.sessionStorage = prev;
-  }
+test('only changed inline text triggers an exit prompt and leaving discards the pending proposal', () => {
+  const g = { original: '原句', matches: [], selected: false };
+  const round = { groups: [g] };
+  const ui = Object.assign(Object.create(RevisionUI.prototype), { panelRound: () => round });
+  ui.edit = { groupId: 0, text: '原句' };
+  assert.equal(ui.hasSingleEdits(), false);
+  ui.edit.text = '改过';
+  assert.ok(changedInput(ui.edit, g));
+  assert.equal(ui.hasSingleEdits(), true);
+  stageEdit(g, ui.edit.text);
+  ui.edit = null;
+  assert.equal(ui.hasSingleEdits(), true);
+  ui.endPanelSession();
+  assert.deepEqual(g, { original: '原句', matches: [], selected: false });
 });
 
 test('per-floor message button reuses auto-applied round instead of wiping rows and undo', async () => {

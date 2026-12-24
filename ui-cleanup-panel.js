@@ -13,7 +13,7 @@ import {
 import { renderCleanupSetup, renderCleanupPreview } from './cleanup-view.js';
 import { button } from './ui-primitives.js';
 import { renderPendingSaveBanner } from './ui-review-panel.js';
-import { KEY, chatKey, hasActiveChat, messageRole, detectSwipeMode, isEligibleMessage, swipeId, messageVersionKey, hasConsistentSwipe } from './controller.js';
+import { KEY, chatKey, hasActiveChat, messageRole, detectSwipeMode, isEligibleMessage, swipeId, messageVersionKey, swipeBaseline } from './controller.js';
 
 const floorPreview = text => {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -95,9 +95,6 @@ export function scanCleanupFloors(c, snapshot, selection) {
       throw new Error(`${item.floorId}# 已不存在或消息状态已变化，请刷新楼层列表。`);
     }
     const sid = swipeId(item.message);
-    if (!hasConsistentSwipe(item.message, sid, item.message.mes)) {
-      throw new Error(`${idx}# 正文与回复版本不一致，请核对后再扫描。`);
-    }
     frozen.push({ key: item.key, floorId: idx, role: item.role });
     const { blocks, warnings } = findCleanupBlocks(item.message.mes, rules, item.role);
     if (!blocks.length && !warnings.length) continue;
@@ -117,6 +114,7 @@ export function scanCleanupFloors(c, snapshot, selection) {
       target: { chatKey: startKey, message: item.message, messageUid: item.message.extra?.[KEY]?.id ?? null, role: item.role },
       swipeId: sid,
       versionKey: messageVersionKey(item.message, sid),
+      swipeBaseline: swipeBaseline(item.message, sid),
       text: item.message.mes,
       preview: floorPreview(item.message.mes),
       blocks: mapped,
@@ -325,13 +323,6 @@ function commitCleanupRecent(ui, raw, { inPlace = false } = {}) {
 export async function applyCleanup(ui, undo = false) {
   if (undo) {
     if (!ui.c.undoCleanup) throw new Error('没有可撤销的清理记录。');
-    const targetUids = new Set((ui.c.undoCleanup.items ?? []).map(it => it.messageUid).filter(Boolean));
-    for (const msg of ui.c.context()?.chat ?? []) {
-      if (targetUids.has(msg?.extra?.text_revision?.id) && ui.hasProtectedFloorEdits?.(msg)) {
-        const idx = ui.c.context().chat.indexOf(msg);
-        throw new Error(`${idx >= 0 ? `${idx}#` : '目标楼层'} 存在未完成的编辑草稿或未应用手改，请先处理后再撤销清理。`);
-      }
-    }
     ui.say('正在撤销上次清理并保存……');
     const res = await ui.c.commitCleanup(null, { undo: true, undoCleanup: ui.c.undoCleanup });
     ui.cleanupNotice = null;
@@ -344,12 +335,6 @@ export async function applyCleanup(ui, undo = false) {
   if (!session.scan) throw new Error('请先扫描待清理内容。');
   const affected = session.scan.sections.filter(s => s.blocks.some(b => b.selected && !b.conflict));
   if (!affected.length) { ui.say('请至少勾选一个要清理的包裹块。'); return; }
-  for (const section of affected) {
-    if (ui.hasProtectedFloorEdits?.(section.message)) {
-      const idx = ui.c.context().chat.indexOf(section.message);
-      throw new Error(`${idx >= 0 ? `${idx}#` : '目标楼层'} 存在未完成的草稿或未应用手改，请先处理后再清理。`);
-    }
-  }
   const summary = cleanupSummaryForScan(session.scan);
   ui.say('正在清理标签并保存……');
   const res = await ui.c.commitCleanup(session.scan);

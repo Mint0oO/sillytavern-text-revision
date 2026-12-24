@@ -1348,7 +1348,10 @@ test('starfall resolvePendingWithServer keeps pendingSave and context.chat on re
   shouldThrowRead = false;
   currentChatId = '88';
   await assert.rejects(() => inst.controller.resolvePendingWithServer(), /当前聊天已切换/);
-  assert.equal(inst.controller.pendingSave, pending);
+  assert.equal(inst.controller.pendingSave, null, 'the new chat has no pending write');
+  currentChatId = '77';
+  await inst.host.syncChat();
+  assert.equal(inst.controller.pendingSave, pending, 'the original chat keeps its own pending write');
 });
 
 test('starfall resolvePendingWithServer reconciles chatMetadata instead of cementing failed rounds (in-memory and reload)', async () => {

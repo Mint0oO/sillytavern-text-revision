@@ -80,7 +80,7 @@ test('legacy migration merges repeated runs without guessing identical independe
   assert.equal(migrated[0].log.length, 2);
 });
 
-test('mergeBatchHistory appends logs, generates unique ids, preserves summary on repeat boundHistory, and pins manual edits', () => {
+test('mergeBatchHistory appends logs, generates unique ids, preserves summary on repeat boundHistory, and expires old unapplied edits', () => {
   const existing = {
     ...record(1, 1, 1),
     engineVersion: 10,
@@ -96,10 +96,9 @@ test('mergeBatchHistory appends logs, generates unique ids, preserves summary on
     summary: { count: 3, fields: 2 },
     log: [{ before: 'a', after: 'b' }],
   }));
-  // Existing pinned floor with manual edit stays full even past 10 & 99 limits.
   const bounded = boundHistory([existing, ...older]);
   const keptExisting = bounded.find(r => r.messageUid === 'floor-1');
-  assert.ok(keptExisting && !keptExisting.logOnly, 'manual-edit floor must stay pinned');
+  assert.equal(keptExisting, undefined);
   const repeated = boundHistory(bounded);
   const logOnlyRec = repeated.find(r => r.logOnly);
   assert.ok(logOnlyRec.summary.fields > 0, 'repeated compaction must preserve summary.fields');
