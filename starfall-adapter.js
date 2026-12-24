@@ -833,7 +833,7 @@ export async function initStarfall() {
   const host = createStarfallHost();
   const c = new RevisionController(() => host.context, host.verifyStarfallSave, { verifyBatchSave: host.verifyStarfallBatchSave });
   host.setHasPendingConflict(chatId => Boolean(
-    c.pendingByChat.has(JSON.stringify([host.context.groupId ?? null, host.context.characterId ?? null, chatId]))
+    c.pendingSave && c.pendingSave.chatKey === JSON.stringify([host.context.groupId ?? null, host.context.characterId ?? null, chatId])
   ));
   c.resolvePendingWithServer = async () => {
     if (c.busy) throw new Error('正在处理，请稍候。');
@@ -870,7 +870,7 @@ export async function initStarfall() {
   const { modal: exportModal, openExport } = setupExportModal(ui);
   ui.exportRules = openExport;
 
-  for (const dialog of [ui.dialog, ui.recoveryModal, ui.ruleModal, ui.groupModal, ui.importModal, ui.scopeModal, ui.sourceModal, ui.presetModal, exportModal]) {
+  for (const dialog of [ui.dialog, ui.ruleModal, ui.groupModal, ui.importModal, ui.scopeModal, ui.sourceModal, ui.presetModal, exportModal]) {
     useNonModalDialog(dialog);
   }
 
@@ -879,7 +879,7 @@ export async function initStarfall() {
     (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth < 50) ||
     (typeof globalThis.innerHeight === 'number' && globalThis.innerHeight < 50)
   );
-  const hasOpenSubmodal = () => Boolean(ui.recoveryModal?.open || ui.ruleModal?.open || ui.groupModal?.open || ui.importModal?.open || ui.scopeModal?.open || ui.sourceModal?.open || ui.presetModal?.open || exportModal?.open);
+  const hasOpenSubmodal = () => Boolean(ui.ruleModal?.open || ui.groupModal?.open || ui.importModal?.open || ui.scopeModal?.open || ui.sourceModal?.open || ui.presetModal?.open || exportModal?.open);
   ui.isMainOpen = () => !isCollapsed() && Boolean(ui.edit || ui.screen !== 'review' || ui.reviewMode !== 'single' || hasOpenSubmodal());
 
   const originalOpenDetected = ui.openDetected.bind(ui);
@@ -987,33 +987,14 @@ export async function initStarfall() {
     await host.context.eventSource.emit(ev, ...args);
   });
   for (const key of ['CHAT_CHANGED', 'CHAT_LOADED']) {
-    const eventName = host.context.eventTypes[key];
-    if (!eventName || typeof globalThis.eventOn !== 'function') continue;
-    globalThis.eventOn(eventName, (...args) => {
-      if (c.generation) c.endGeneration();
-      eventTail = eventTail.then(async () => {
-        await waitForWrites();
-        await host.syncChat();
-        await host.context.eventSource.emit(host.context.eventTypes.CHAT_CHANGED, ...args);
-        try { await ui.open(); } catch (err) { if (c.pendingSave) ui.say(err.message, true); }
-      }).catch(() => { });
+    enqueueEvent(key, async (ev, ...args) => {
+      await waitForWrites();
+      await host.syncChat();
+      await host.context.eventSource.emit(host.context.eventTypes.CHAT_CHANGED, ...args);
+      await ui.open();
     });
   }
-  for (const key of ['GENERATION_ENDED', 'GENERATION_STOPPED']) {
-    const eventName = host.context.eventTypes[key];
-    if (!eventName || typeof globalThis.eventOn !== 'function') continue;
-    globalThis.eventOn(eventName, (...args) => {
-      c.endGeneration();
-      eventTail = eventTail.then(async () => {
-        await waitForWrites();
-        await host.syncChat();
-        if (ui.batchSession) ui.batchSession.snapshotDirty = true;
-        if (ui.cleanupSession) ui.cleanupSession.snapshotDirty = true;
-        await host.context.eventSource.emit(eventName, ...args);
-      }).catch(() => { });
-    });
-  }
-  for (const key of ['CHARACTER_MESSAGE_RENDERED', 'MESSAGE_RECEIVED', 'MESSAGE_SWIPED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_DELETED']) {
+  for (const key of ['CHARACTER_MESSAGE_RENDERED', 'MESSAGE_RECEIVED', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'MESSAGE_SWIPED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_DELETED']) {
     enqueueEvent(key, async (ev, ...args) => {
       await waitForWrites();
       const beforeSnap = key === 'MESSAGE_UPDATED' ? snapshotMessages() : null;

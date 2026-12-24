@@ -462,6 +462,7 @@ function finishBatchEdit(ui, text = ui.batchSession.edit.text) {
   group.userEdited = true;
   group.selected = ready(group);
   session.edit = null;
+  ui.say('');
   refreshBatchRows(ui, [group.reviewId]);
 }
 
@@ -525,10 +526,11 @@ export async function handleBatchClick(ui, data, b, e) {
   if (data.batchSectionCollapse !== undefined) {
     const id = data.batchSectionCollapse;
     if (session.edit?.sectionId === id && !session.collapsedSections.has(id)) {
-      throw new Error('该楼层还有未完成的编辑，请先完成或取消编辑。');
+      finishBatchEdit(ui);
     }
     if (session.collapsedSections.has(id)) session.collapsedSections.delete(id);
     else session.collapsedSections.add(id);
+    ui.say('');
     ui.render();
     ui.dialog.querySelector(`[data-batch-section-collapse="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
     return true;
@@ -566,6 +568,7 @@ export async function handleBatchClick(ui, data, b, e) {
     if (!batchEditable(ui.c, session.scan)) throw new Error('规则或检测范围已变化，请重新检测。');
     const previousId = session.edit?.reviewId;
     session.edit = { reviewId: id, sectionId: found.section.id, text: proposal(found.group), matches: clone(found.group.matches), expanded: false };
+    ui.say('');
     refreshBatchRows(ui, [previousId, id]);
     ui.dialog.querySelector('#tr-edit')?.focus();
     return true;
@@ -589,6 +592,7 @@ export async function handleBatchClick(ui, data, b, e) {
   if (data.action === 'cancel-edit' && session.edit) {
     const id = session.edit.reviewId;
     session.edit = null;
+    ui.say('');
     refreshBatchRows(ui, [id]);
     return true;
   }

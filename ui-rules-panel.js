@@ -175,9 +175,10 @@ export async function openRuleImport(ui, file) {
     : append + (intent === 'append' ? '' : button('替换全部', 'class="tr-primary" data-action="import-replace"'));
   const emptyAppendNote = intent === 'append' && !imported.rules.length && !imported.groups.length
     ? '<p class="tr-decision-note tr-attention">文件中没有可追加的规则或分组。</p>' : '';
+  const actionsClass = !preset && intent !== 'append' ? 'tr-decision-actions tr-decision-actions-stacked' : 'tr-decision-actions';
   ui.importModal.querySelector('h3').textContent = preset ? '导入新预设' : intent === 'append' ? '追加导入规则' : '导入角色规则';
   ui.importModal.querySelector('.tr-modal-body').innerHTML = `${target}${emptyAppendNote}${preview}${migration}
-    <div class="tr-decision-actions">${button('取消', 'data-action="cancel-import"')}${actions}</div>`;
+    <div class="${actionsClass}">${button('取消', 'data-action="cancel-import"')}${actions}</div>`;
   if (preset) updateImportTarget(ui);
   if (!ui.importModal.open) ui.importModal.showModal();
 }
@@ -192,6 +193,7 @@ function updateImportTarget(ui) {
   modal.querySelector('h3').textContent = match ? '已有同名预设' : '导入新预设';
   submit.textContent = match ? '替换原预设' : '新建并切换';
   modal.querySelector('[data-action="import-copy"]').hidden = !match;
+  modal.querySelector('.tr-decision-actions')?.classList.toggle('tr-decision-actions-stacked', Boolean(match));
   const info = modal.querySelector('[data-import-info]');
   info.classList.toggle('tr-attention', Boolean(match) || submit.disabled);
   info.textContent = submit.disabled ? '请输入 1 至 40 字的预设名称。'

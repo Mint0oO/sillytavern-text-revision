@@ -8,7 +8,7 @@ import { button, icon, dismissActions, createSubmodal, renderChangeLog } from '.
 import { createLauncher, syncLauncherTheme, syncLauncherBadge } from './ui-launcher.js';
 import { DRAFT_STORAGE_KEY, loadReviewDrafts, saveReviewDrafts, matchDraftForRound, storeEditDraft } from './ui-drafts.js';
 import {
-  showRecovery, renderReviewPanel, renderModeButton, reviewSelectionState, renderReviewFooter, renderReviewRow,
+  renderReviewPanel, renderModeButton, reviewSelectionState, renderReviewFooter, renderReviewRow,
   refreshReviewRows, updateReviewSelection, refreshReviewEditor, finishReviewEdit,
   handleReviewClick, handleReviewInput, handleReviewChange,
 } from './ui-review-panel.js';
@@ -115,10 +115,6 @@ export class RevisionUI {
       change: e => this.run(() => this.change(e)),
       submit: e => this.run(() => this.submit(e)),
     };
-    this.recoveryModal = createSubmodal(this.dialog, {
-      id: 'tr-recovery-modal', title: '处理保存', closeLabel: '稍后处理', closeAction: 'defer-save', onEvent,
-      onClose: () => { this.recoveryTicket = null; this.savePreview = null; },
-    });
     this.ruleModal = createSubmodal(this.dialog, {
       id: 'tr-rule-modal', title: '规则', closeLabel: '关闭规则编辑', closeAction: 'cancel-rule', onEvent,
       onClose: () => { if (this.ruleId !== null) { this.ruleDrafts.delete(this.ruleId); this.ruleId = null; } this.ruleOriginal = null; },
@@ -223,8 +219,6 @@ export class RevisionUI {
     });
 
     this.c.onChange = event => {
-      if (event?.type === 'draft-storage-failed') { this.say('浏览器暂存失败，请在切换聊天前确认修改已保存。', true); return; }
-      if (event?.type === 'waiting-generation') { this.say('正在生成新回复，生成完成后会继续保存。'); return; }
       if (event?.type === 'busy') { this.updateBusyControls(); return; }
       if (event?.type === 'pending-storage-failed') {
         this.say('浏览器无法保存待确认状态，刷新页面后可能无法恢复本次保护，请先完成重新确认。', true);
@@ -265,12 +259,7 @@ export class RevisionUI {
   async run(action) { try { await action(); } catch (error) { if (!isDetectionCancelled(error)) this.say(error.message, true); } }
   say(text, error = false) {
     const el = this.dialog.querySelector('.tr-status');
-    const warning = this.c.historyWarning;
-    if (warning && !error && text && warning.key === chatKey(this.c.context())) {
-      text = warning.message;
-      this.c.historyWarning = null;
-    }
-    const modals = [this.recoveryModal, this.ruleModal, this.groupModal, this.presetModal, this.scopeModal, this.importModal, this.sourceModal];
+    const modals = [this.ruleModal, this.groupModal, this.presetModal, this.scopeModal, this.importModal, this.sourceModal];
     el.textContent = error && modals.some(modal => modal?.open) ? '' : text;
     el.classList.toggle('tr-error', error);
     for (const modal of modals) {
@@ -437,7 +426,6 @@ export class RevisionUI {
     return this.c.captureTarget(messageId, { allowUndoable: allowEmpty, includeUser });
   }
   endPanelSession() {
-    if (this.recoveryModal?.open) this.recoveryModal.close();
     this.panelEpoch++;
     this.panelDetection?.abort();
     this.panelTarget = null;
@@ -646,7 +634,8 @@ export class RevisionUI {
     }
     if (!html) return;
 
-    layer.innerHTML = `${shield}<div class="tr-menu-float">${html}</div>`;
+    const bordered = kind === 'preset-actions' || kind === 'rules-more';
+    layer.innerHTML = `${shield}<div class="tr-menu-float${kind === 'mode' ? ' tr-menu-float-mode' : ''}${bordered ? ' tr-menu-float-bordered' : ''}">${html}</div>`;
     const float = layer.querySelector('.tr-menu-float');
     const menu = layer.querySelector('.tr-inline-menu');
     const bounds = shell.getBoundingClientRect();
@@ -655,7 +644,6 @@ export class RevisionUI {
     const above = Math.floor(anchor.top - bounds.top - 12);
     const height = menu.offsetHeight || menu.getBoundingClientRect().height;
     const up = height > below && above > below;
-    const bordered = kind === 'preset-actions' || kind === 'rules-more';
     const available = Math.max(44, (up ? above : below) - (bordered ? 14 : 0));
     const width = float.offsetWidth || menu.offsetWidth;
     let left = (anchor.left + anchor.right - width) / 2 - bounds.left;
@@ -813,7 +801,7 @@ export class RevisionUI {
       const draft = this.panelRound().groups.map(g => this.draftFor(this.panelRound(), g.id)).find(Boolean);
       if (draft) { this.edit = draft; this.render(); }
     }
-    if (!this.c.pendingSave && this.c.settings().enabled !== false && this.panelTarget && (force || !this.panelRound())) {
+    if (this.c.settings().enabled !== false && this.panelTarget && (force || !this.panelRound())) {
       const msg = this.panelTarget.message;
       const includeUser = Boolean(this.c.includeUserFor?.('single'));
       if (!isReply(msg) && !(includeUser && msg?.is_user && !msg?.is_system && typeof msg?.mes === 'string' && msg.mes.trim()) && this.c.hasUndoableRound?.(msg, { includeUser: true })) return;
@@ -866,25 +854,6 @@ export class RevisionUI {
     this.dialog.querySelector('.tr-foot').innerHTML = '';
     const draw = { review: 'review', character: 'characterView', 'character-rules': 'rulesView', rules: 'rulesView', settings: 'settingsView', extract: 'scopeView', exclude: 'scopeView', history: 'historyView' }[this.screen];
     this[draw]();
-    const pending = this.c.pendingSave;
-    if (pending && this.screen === 'review') {
-      const locked = '[data-action="apply"],[data-action="undo"],[data-action="finish-review"],[data-action="scan"],[data-action="scan-latest"],[data-action="batch-apply"],[data-action="batch-undo"],[data-action="cleanup-scan"],[data-action="cleanup-apply"],[data-action="cleanup-undo"],[data-edit],[data-toggle],[data-quick-toggle],[data-all]';
-      this.dialog.querySelectorAll(locked).forEach(el => { el.disabled = true; });
-      if (pending.status === 'unconfirmed' && this.promptedSave !== pending && !this.c.busy && !this.edit && this.dialog.open && !this.dialog.querySelector('.tr-submodal[open]')) {
-        this.promptedSave = pending;
-        Promise.resolve().then(async () => {
-          if (this.c.pendingSave !== pending || this.c.busy || this.screen !== 'review' || this.edit) return;
-          try {
-            const res = await this.c.confirmPendingSave({ clearOnUnsaved: true });
-            if (res?.kind === 'batch' || res?.kind === 'cleanup') this.onBatchPendingConfirmed?.(res);
-            this.render();
-            this.say(res?.status === 'old' ? '上次修改未保存，已恢复原状，可重新应用。' : '已确认保存。');
-          } catch {
-            if (this.dialog.open) this.render();
-          }
-        });
-      }
-    }
     this.updateBusyControls();
     const nextKey = this.currentScrollKey();
     this.activeScrollKey = nextKey;
@@ -993,12 +962,6 @@ export class RevisionUI {
       this.closePopoverMenu(false);
     }
 
-    if (data.action === 'defer-save') {
-      this.recoveryModal.close();
-      if (this.c.pendingSave?.storageFailed) this.say('暂存失败，刷新前请保存或复制修改稿。', true);
-      else if (this.c.pendingSave) this.say('本标签页已暂存修改稿。可点「处理保存」继续。');
-      return;
-    }
     if (data.action === 'close') {
       if (this.hasUnappliedBatchEdits?.() && !globalThis.confirm('当前批量审查还有未应用的手工修改，关闭面板会清空这些修改，确定关闭吗？')) return;
       this.dialog.close();

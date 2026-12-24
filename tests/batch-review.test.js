@@ -10,7 +10,7 @@ import {
   scanBatchFloors, allBatchGroups, batchSectionSelectionState,
 } from '../batch-scan.js';
 import { renderBatchSetup, renderBatchReview } from '../batch-view.js';
-import { finalizeBatchCommit, createEmptyBatchSession, applyBatchChanges } from '../ui-batch-panel.js';
+import { finalizeBatchCommit, createEmptyBatchSession, applyBatchChanges, handleBatchClick } from '../ui-batch-panel.js';
 
 function makeBatchFixture(texts, { rules, scope } = {}) {
   let disk = null;
@@ -427,21 +427,20 @@ test('verifyBatchChatSave classifies all 6 read-back states accurately', async t
   serverReply = [{ chat_metadata: { [KEY]: expectedMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '甲安静。', 'g1'), msg(2, 'u2', '乙冷静。', 'g2')];
   await verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true });
 
-  // 2. All before -> offer retry
+  // 2. All before + base meta -> old
   serverReply = [{ chat_metadata: { [KEY]: baseMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '甲极其安静。', 'g1'), msg(2, 'u2', '乙极度冷静。', 'g2')];
-  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'unsaved');
+  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'old');
 
-  // 3. Unknown history baseline does not obscure a verified old body
-  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: false }), e => e instanceof SaveConflictError && e.status === 'unsaved');
+  // 3. Unknown server baseline -> diverged (never guess old!)
+  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: false }), e => e instanceof SaveConflictError && e.status === 'diverged');
 
   // 4. Mixed new & old -> diverged
   serverReply = [{ chat_metadata: { [KEY]: expectedMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '甲安静。', 'g1'), msg(2, 'u2', '乙极度冷静。', 'g2')];
   await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'diverged');
 
-  // 5. All after but old metadata -> report history separately
+  // 5. All after but old metadata -> diverged
   serverReply = [{ chat_metadata: { [KEY]: baseMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '甲安静。', 'g1'), msg(2, 'u2', '乙冷静。', 'g2')];
-  const confirmed = await verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true });
-  assert.equal(confirmed.historyMismatch, true);
+  await assert.rejects(verifyBatchChatSave(f.ctx, plan, expectedMeta, { serverBaseMeta: baseMeta, serverBaseMetaKnown: true }), e => e instanceof SaveConflictError && e.status === 'diverged');
 
   // 6. Third-party text -> diverged
   serverReply = [{ chat_metadata: { [KEY]: expectedMeta } }, msg(0, 'u0', '开场白。', 'g0'), msg(1, 'u1', '第三方修改', 'g1'), msg(2, 'u2', '乙冷静。', 'g2')];
@@ -513,5 +512,49 @@ test('applyBatchChanges never blocks its own manual edits and lets user confirm 
     assert.equal(ui2.savedDrafts, true);
   } finally {
     globalThis.confirm = origConfirm;
+  }
+});
+
+test('collapsing an active batch section auto-finishes and saves its inline edit', async () => {
+  const f = makeBatchFixture(['开场白。', '甲极其安静。']);
+  const snap = inspectBatchFloors(f.ctl);
+  const sel = createInitialBatchSelection(snap);
+  toggleBatchAll(snap, sel, true);
+  const scan = await scanBatchFloors(f.ctl, snap, sel);
+  const section = scan.sections[0];
+  const group = section.groups[0];
+  const messages = [];
+  let rendered = 0;
+
+  const ui = {
+    c: f.ctl,
+    batchSession: {
+      ...createEmptyBatchSession(),
+      phase: 'review',
+      scan,
+      edit: { reviewId: group.reviewId, sectionId: section.id, text: '甲很安静。', matches: structuredClone(group.matches), expanded: false },
+    },
+    batchSelectionMap: null,
+    dialog: { querySelector: () => null },
+    render() { rendered++; },
+    say(msg) { messages.push(msg); },
+    row: () => '',
+  };
+
+  const origCSS = globalThis.CSS;
+  globalThis.CSS = { escape: String };
+  try {
+    const handled = await handleBatchClick(ui, { batchSectionCollapse: section.id }, null, { detail: 1 });
+    assert.equal(handled, true);
+    assert.equal(ui.batchSession.edit, null);
+    assert.equal(group.manual, true);
+    assert.equal(group.draft, '甲很安静。');
+    assert.equal(group.userEdited, true);
+    assert.equal(group.selected, true);
+    assert.equal(ui.batchSession.collapsedSections.has(section.id), true);
+    assert.equal(rendered, 1);
+    assert.deepEqual(messages, ['', '']);
+  } finally {
+    globalThis.CSS = origCSS;
   }
 });

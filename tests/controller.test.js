@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RevisionController, KEY, SaveConflictError, verifyChatSave } from '../controller.js';
 import { DEFAULT_RULES, DEFAULT_RULE_GROUPS, ENGINE_VERSION, validateRule } from '../engine.js';
+import { inspectBatchFloors, createInitialBatchSelection, toggleBatchAll, scanBatchFloors } from '../batch-scan.js';
 import { createRuleDraft, simpleRule } from '../rule-editor.js';
 
 function fixture() {
@@ -452,4 +453,39 @@ test('single-floor delete-entire-reply remains undoable after reload', async () 
   assert.equal(reloaded.canUndoRound(loadedRound), true);
   await reloaded.commit(loadedRound, { undo: true });
   assert.equal(f.ctx.chat[0].mes, '只有这一句极其多余。');
+});
+
+test('unrendered floor DOM and crashing updateMessageBlock/listeners never abort commit or trap pendingSave', async () => {
+  const f = fixture();
+  f.ctx.eventTypes = { MESSAGE_EDITED: 'MESSAGE_EDITED', MESSAGE_UPDATED: 'MESSAGE_UPDATED' };
+  f.ctx.eventSource = {
+    async emit() { throw new Error('third-party listener crashed'); },
+  };
+  f.ctx.updateMessageBlock = () => { throw new TypeError("Cannot read properties of undefined (reading 'getAttribute')"); };
+
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    getElementById: id => id === 'chat' ? { querySelector: () => null } : null,
+    querySelector: () => null,
+  };
+  try {
+    const r = await f.ctl.detect(0);
+    await f.ctl.commit(r);
+    assert.equal(f.ctl.pendingSave, null);
+    assert.match(f.ctx.chat[0].mes, /^你疲惫。空位(很有|有)吸引力。$/);
+
+    // Batch commit also ignores unrendered DOM and crashing listeners.
+    f.ctx.chat.push({ is_user: false, mes: '她极其紧张。', swipe_id: 0, swipes: ['她极其紧张。'], extra: {} });
+    f.ctl.verifyBatchSave = async () => {};
+    const snap = inspectBatchFloors(f.ctl);
+    const sel = createInitialBatchSelection(snap);
+    toggleBatchAll(snap, sel, true);
+    const scan = await scanBatchFloors(f.ctl, snap, sel);
+    scan.sections = scan.sections.filter(s => s.floorId === 1);
+    await f.ctl.commitBatch(scan);
+    assert.equal(f.ctl.pendingSave, null);
+    assert.equal(f.ctx.chat[1].mes, '她紧张。');
+  } finally {
+    globalThis.document = origDoc;
+  }
 });

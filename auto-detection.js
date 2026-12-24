@@ -71,7 +71,6 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
   async function flush() {
     timer = null;
     if (!enabled()) { clear(); return; }
-    if (c.pendingSave) { deferred = pending; pending = null; return; }
     if (c.busy || running) { if (pending) arm(); return; }
     const snapshot = pending;
     pending = null;
@@ -128,7 +127,6 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
     }
   }
   async function afterPanelClose() {
-    if (c.pendingSave) return;
     if (!enabled()) { pending = deferred = readyToShow = null; return; }
     if (deferred) {
       const snapshot = deferred;
@@ -152,15 +150,10 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
   on('GENERATION_STARTED', (type, options, dryRun) => {
     if (dryRun || type === 'quiet') return;
     clear();
-    c.beginGeneration();
   });
-  on('CHARACTER_MESSAGE_RENDERED', (id, type) => {
-    if (type !== 'first_message' && Number(id) === c.latestReply()) c.generationRendered();
-    schedule(id, type);
-  });
-  const completed = () => { c.endGeneration(); schedule(c.latestReply()); };
-  on('GENERATION_ENDED', completed);
-  on('GENERATION_STOPPED', completed);
+  on('CHARACTER_MESSAGE_RENDERED', schedule);
+  on('GENERATION_ENDED', () => schedule(c.latestReply()));
+  on('GENERATION_STOPPED', () => schedule(c.latestReply()));
   on('MESSAGE_SWIPED', id => {
     const message = c.context().chat[id];
     // A new swipe has no saved text yet. Wait for its completion event.
@@ -174,6 +167,6 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
     if (readyToShow && c.locateRound(readyToShow.round) < 0) readyToShow = null;
     c.onChange();
   });
-  on('CHAT_CHANGED', () => { clear(); c.endGeneration(); ui.resetChat(); });
+  on('CHAT_CHANGED', () => { clear(); ui.resetChat(); });
   return { cancel: clear, flush, afterPanelClose };
 }
