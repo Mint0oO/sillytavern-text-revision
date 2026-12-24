@@ -409,12 +409,28 @@ export async function applyBatchChanges(ui, undo = false) {
     ? (session.undoBatch?.items ?? []).map(it => ui.c.context().chat.find(m => m?.extra?.text_revision?.id === it.messageUid)).filter(Boolean)
     : session.scan.sections.filter(s => s.groups.some(g => g.selected && ready(g))).map(s => s.message);
 
-  // Guard against active single-floor drafts or unapplied manual edits on target floors.
+  // Guard ONLY against single-floor drafts or unapplied manual edits (never this batch session's own edits).
+  const singleConflicts = [];
   for (const msg of targetMessages) {
-    if (ui.hasProtectedFloorEdits?.(msg)) {
+    const st = ui.findPendingEditsForMessage?.(msg);
+    if (st?.hasDraft || st?.hasManual) {
       const idx = ui.c.context().chat.indexOf(msg);
-      throw new Error(`${idx >= 0 ? `${idx}#` : '目标楼层'} 存在未完成的单层草稿或未应用手改，请先处理后再批量${undo ? '撤销' : '应用'}。`);
+      singleConflicts.push({ msg, st, label: idx >= 0 ? `${idx}#` : '目标楼层' });
     }
+  }
+  if (singleConflicts.length) {
+    const labels = singleConflicts.slice(0, 5).map(c => c.label).join('、') + (singleConflicts.length > 5 ? ` 等 ${singleConflicts.length} 层` : '');
+    if (!globalThis.confirm(`${labels} 存在未应用的单层草稿或手改，继续批量${undo ? '撤销' : '应用'}将覆盖这些旧草稿，确定继续吗？`)) return;
+    let draftRemoved = false;
+    for (const { st } of singleConflicts) {
+      if (st.round && ui.edit?.roundId === st.round.id) ui.edit = null;
+      if (st.round && ui.drafts?.size) {
+        for (const [k, d] of [...ui.drafts.entries()]) {
+          if (d.roundId === st.round.id) { ui.drafts.delete(k); draftRemoved = true; }
+        }
+      }
+    }
+    if (draftRemoved) ui.saveDrafts?.();
   }
 
   if (undo && session.undoBatch) {
