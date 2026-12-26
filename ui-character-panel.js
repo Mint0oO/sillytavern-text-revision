@@ -11,6 +11,7 @@ import {
 } from './character-scan.js';
 import { renderCharacterSetup, renderCharacterReview } from './character-view.js';
 import { button } from './ui-primitives.js';
+import { recordError } from './error-log.js';
 
 export function resetCharacterSession(ui) {
   ui.characterEpoch = (ui.characterEpoch ?? 0) + 1;
@@ -63,6 +64,7 @@ export async function loadCharacterSnapshot(ui) {
     ui.characterSelection = createInitialCharacterSelection(snapshot);
   } catch (error) {
     if (epoch !== ui.characterEpoch || !ui.dialog.open) return;
+    recordError('character.loadSnapshot', error);
     ui.characterError = error?.message || '读取当前角色信息失败。';
   } finally {
     if (epoch === ui.characterEpoch) {
@@ -286,7 +288,10 @@ export async function returnToCharacterSetup(ui) {
     ui.characterSelection = sameCharacter
       ? reconcileCharacterSelection(liveSnapshot, prevSelection, prevSnapshot)
       : createInitialCharacterSelection(liveSnapshot);
-  } catch { /* Keep previous snapshot if refresh fails transiently. */ }
+  } catch (error) {
+    /* Keep previous snapshot if refresh fails transiently. */
+    recordError('character.refreshSnapshot', error);
+  }
   if (ui.dialog.open && ui.screen === 'character') ui.render();
 }
 

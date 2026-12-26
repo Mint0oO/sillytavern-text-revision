@@ -1,4 +1,5 @@
 import { chatKey, isReply, swipeId, messageVersionKey, swipeBaseline, matchesSwipe, isDetectionCancelled } from './controller.js';
+import { isUnexpectedRuntimeError, recordError } from './error-log.js';
 
 class AutoCommitDeferredError extends Error {
   constructor() { super('面板已打开，自动应用已延后。'); this.name = 'AutoCommitDeferredError'; }
@@ -118,7 +119,11 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
         }
         return;
       }
-      if (snapshot.epoch === epoch && !isDetectionCancelled(error)) { handled = null; ui.say(error.message, true); }
+      if (snapshot.epoch === epoch && !isDetectionCancelled(error)) {
+        if (isUnexpectedRuntimeError(error)) recordError('auto-detection', error);
+        handled = null;
+        ui.say(error.message, true);
+      }
     } finally {
       activeDetection = null;
       running = false;
@@ -145,7 +150,11 @@ export function attachAutoDetection(c, ui, clock = { setTimeout: (fn, delay) => 
     }
   }
 
-  ui.onMainClosed = () => afterPanelClose().catch(error => ui.say(error.message, true));
+  ui.onMainClosed = () => afterPanelClose().catch(error => {
+    if (isDetectionCancelled(error)) return;
+    if (isUnexpectedRuntimeError(error)) recordError('auto-detection', error);
+    ui.say(error.message, true);
+  });
   on('GENERATION_STARTED', (type, options, dryRun) => {
     if (dryRun || type === 'quiet') return;
     clear();

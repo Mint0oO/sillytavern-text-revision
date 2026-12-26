@@ -2,10 +2,13 @@ import { RevisionController, verifyChatSave, verifyBatchChatSave } from './contr
 import { RevisionUI } from './ui.js';
 import { attachAutoDetection } from './auto-detection.js';
 import { attachMessageButtons } from './message-buttons.js';
+import { initErrorLogSession, recordError } from './error-log.js';
 
 function init() {
   if (document.getElementById('tr-root')) return;
   if (!globalThis.SillyTavern?.getContext) return;
+  initErrorLogSession({ env: 'sillytavern' });
+  try {
   const getContext = () => SillyTavern.getContext();
   const c = new RevisionController(getContext, verifyChatSave, { verifyBatchSave: verifyBatchChatSave });
   const ui = new RevisionUI(c, { floorSwitcher: true, batchReview: true, cleanup: true, includeUserMessages: true, bodyPresets: true });
@@ -56,6 +59,10 @@ function init() {
     getContext().SlashCommandParser.addCommandObject(getContext().SlashCommand.fromProps({
       name: 'text-revision', callback: async () => { await ui.open(); return ''; }, helpString: '打开词句修订面板。',
     }));
+  }
+  } catch (error) {
+    recordError('index.init', error);
+    throw error;
   }
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });

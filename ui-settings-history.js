@@ -4,6 +4,7 @@ import { clone, chatKey } from './controller.js';
 import { discardEdits } from './ui-drafts.js';
 import { renderSettingsView, executionDescription } from './settings-view.js';
 import { button, glyph, icon, renderChangeLog } from './ui-primitives.js';
+import { clearErrorLog, formatErrorLogReport, getErrorLogSnapshot } from './error-log.js';
 
 export function renderSlider(id, label, value, max = 100) {
   const normalized = Math.max(0, Math.min(max, Number(value) || 0));
@@ -16,6 +17,11 @@ export function renderSettingsPanel(ui) {
     slider: renderSlider,
     glyph,
     showIncludeUser: Boolean(ui.capabilities?.includeUserMessages),
+    errorLog: {
+      open: Boolean(ui.errorLogOpen),
+      snapshot: getErrorLogSnapshot(),
+      copyFallbackText: ui.errorLogCopyText || '',
+    },
   }));
   ui.launcherTheme();
 }
@@ -118,6 +124,40 @@ export async function handleSettingsHistoryClick(ui, data) {
       ui.render(); ui.say('旧副本已清理并保存。');
       return true;
     }
+    case 'toggle-error-log':
+      ui.errorLogOpen = !ui.errorLogOpen;
+      ui.errorLogCopyText = '';
+      ui.render();
+      ui.dialog.querySelector('[data-action="toggle-error-log"]')?.focus({ preventScroll: true });
+      return true;
+    case 'copy-error-log': {
+      const snapshot = getErrorLogSnapshot();
+      if (!snapshot.totalCount) return true;
+      const report = formatErrorLogReport(snapshot);
+      try {
+        if (globalThis.navigator?.clipboard?.writeText) {
+          await globalThis.navigator.clipboard.writeText(report);
+          if (ui.errorLogCopyText) { ui.errorLogCopyText = ''; ui.render(); }
+          ui.say('报错日志已复制到剪贴板。');
+          globalThis.toast?.('success', '报错日志已复制到剪贴板');
+          return true;
+        }
+      } catch { }
+      ui.errorLogCopyText = report;
+      ui.errorLogOpen = true;
+      ui.render();
+      const box = ui.dialog.querySelector('.tr-error-log-copybox');
+      box?.focus?.();
+      box?.select?.();
+      ui.say('已选中全部日志，请按 Ctrl+C 复制。');
+      return true;
+    }
+    case 'clear-error-log':
+      clearErrorLog();
+      ui.errorLogCopyText = '';
+      ui.render();
+      ui.say('已清空报错日志。');
+      return true;
     default: return false;
   }
 }

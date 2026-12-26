@@ -1,11 +1,11 @@
 {
   "name": "sillytavern-text-revision",
-  "version": "0.9.95",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.js",
-    "check": "node --check index.js && node --check auto-detection.js && node --check message-buttons.js && node --check engine.js && node --check controller.js && node --check history-store.js && node --check ui.js && node --check ui-primitives.js && node --check ui-launcher.js && node --check ui-drafts.js && node --check ui-review-panel.js && node --check ui-rules-panel.js && node --check ui-character-panel.js && node --check ui-settings-history.js && node --check batch-scan.js && node --check batch-view.js && node --check ui-batch-panel.js && node --check cleanup-engine.js && node --check cleanup-view.js && node --check ui-cleanup-panel.js && node --check body-presets.js && node --check sentences.js && node --check rule-editor.js && node --check rule-form.js && node --check rule-transfer.js && node --check rule-groups.js && node --check regex-support.js && node --check regex-worker.js && node --check scanner.js && node --check rules-view.js && node --check settings-view.js && node --check character-scan.js && node --check character-view.js && node --check starfall-adapter.js && node --check scripts/build-starfall.mjs",
+    "check": "node --check index.js && node --check error-log.js && node --check auto-detection.js && node --check message-buttons.js && node --check engine.js && node --check controller.js && node --check history-store.js && node --check ui.js && node --check ui-primitives.js && node --check ui-launcher.js && node --check ui-drafts.js && node --check ui-review-panel.js && node --check ui-rules-panel.js && node --check ui-character-panel.js && node --check ui-settings-history.js && node --check batch-scan.js && node --check batch-view.js && node --check ui-batch-panel.js && node --check cleanup-engine.js && node --check cleanup-view.js && node --check ui-cleanup-panel.js && node --check body-presets.js && node --check sentences.js && node --check rule-editor.js && node --check rule-form.js && node --check rule-transfer.js && node --check rule-groups.js && node --check regex-support.js && node --check regex-worker.js && node --check scanner.js && node --check rules-view.js && node --check settings-view.js && node --check character-scan.js && node --check character-view.js && node --check starfall-adapter.js && node --check scripts/build-starfall.mjs",
     "dev": "node scripts/dev-server.mjs",
     "build:starfall": "node scripts/build-starfall.mjs"
   }

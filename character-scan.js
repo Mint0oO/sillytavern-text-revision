@@ -2,6 +2,7 @@
 import { applySelected, ready, validateRule, newId, LIMITS } from './engine.js';
 import { scanPrepared } from './scanner.js';
 import { effectiveRules } from './rule-groups.js';
+import { markErrorLogged, recordError } from './error-log.js';
 
 export const CHARACTER_SCAN_SCOPE = Object.freeze({
   extractEnabled: false,
@@ -359,7 +360,7 @@ export async function inspectCharacterContext(context) {
     return { status: 'no-character', reason: '请先打开一个角色聊天。' };
   }
   if (typeof context.unshallowCharacter === 'function') {
-    try { await context.unshallowCharacter(characterId); } catch { /* Best effort for already-loaded characters. */ }
+    try { await context.unshallowCharacter(characterId); } catch (error) { /* Best effort for already-loaded characters. */ recordError('character.unshallow', error); }
   }
   const character = context.characters[characterId];
   if (!character) return { status: 'no-character', reason: '请先打开一个角色聊天。' };
@@ -404,6 +405,7 @@ export async function inspectCharacterContext(context) {
         const data = await context.loadWorldInfo(worldName);
         worldEntries = extractWorldEntries(data);
       } catch (error) {
+        recordError('character.loadWorldInfo', error);
         worldError = error?.message || '读取世界书失败。';
       }
     }
@@ -773,13 +775,20 @@ function syncPersonaValue(context, value) {
 }
 
 async function saveCharacterPatch(context, patch) {
-  const response = await fetch('/api/characters/merge-attributes', {
-    method: 'POST',
-    headers: context.getRequestHeaders(),
-    body: JSON.stringify(patch),
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok) throw new Error(`角色卡保存失败（HTTP ${response.status}）。`);
+  let httpStatus;
+  try {
+    const response = await fetch('/api/characters/merge-attributes', {
+      method: 'POST',
+      headers: context.getRequestHeaders(),
+      body: JSON.stringify(patch),
+      signal: AbortSignal.timeout(15000),
+    });
+    httpStatus = response.status;
+    if (!response.ok) throw new Error(`角色卡保存失败（HTTP ${response.status}）。`);
+  } catch (error) {
+    recordError('character.saveCharacter', error, { httpStatus });
+    throw error;
+  }
 }
 
 async function writeTargetChanges(context, meta, items, { saveCharacter = saveCharacterPatch } = {}) {
@@ -805,10 +814,21 @@ async function writeTargetChanges(context, meta, items, { saveCharacter = saveCh
   let worldData = null;
   if (needsWorld) {
     if (typeof context.loadWorldInfo !== 'function' || typeof context.saveWorldInfo !== 'function') {
-      throw new Error('当前酒馆环境不支持保存世界书。');
+      const err = new Error('当前酒馆环境不支持保存世界书。');
+      recordError('character.saveWorldInfo', err, { op: 'missing-api' });
+      throw err;
     }
-    worldData = await context.loadWorldInfo(meta.worldName);
-    if (!worldData?.entries) throw new Error(`未能读取世界书“${meta.worldName}”。`);
+    try {
+      worldData = await context.loadWorldInfo(meta.worldName);
+    } catch (error) {
+      recordError('character.saveWorldInfo', error, { op: 'load' });
+      throw error;
+    }
+    if (!worldData?.entries) {
+      const err = new Error(`未能读取世界书“${meta.worldName}”。`);
+      recordError('character.saveWorldInfo', err, { op: 'load-empty' });
+      throw err;
+    }
   }
 
   for (const item of items) {
@@ -864,7 +884,10 @@ async function writeTargetChanges(context, meta, items, { saveCharacter = saveCh
       await context.saveWorldInfo(meta.worldName, worldData, true);
     } catch (error) {
       for (const [entry, oldText] of previousEntries) if (entry) entry.content = oldText;
-      throw new Error(`世界书保存失败：${error?.message || '请检查酒馆连接。'}`);
+      recordError('character.saveWorldInfo', error, { op: 'save' });
+      const wrapped = new Error(`世界书保存失败：${error?.message || '请检查酒馆连接。'}`);
+      markErrorLogged(wrapped);
+      throw wrapped;
     }
     context.reloadWorldInfoEditor?.(meta.worldName, false);
   }

@@ -7,6 +7,7 @@ import { listBodyPresets } from './body-presets.js';
 import { button, icon, dismissActions, createSubmodal, renderChangeLog } from './ui-primitives.js';
 import { createLauncher, syncLauncherTheme, syncLauncherBadge } from './ui-launcher.js';
 import { changedInput, discardEdits } from './ui-drafts.js';
+import { isUnexpectedRuntimeError, recordError } from './error-log.js';
 import {
   renderReviewPanel, renderModeButton, reviewSelectionState, renderReviewFooter, renderReviewRow,
   refreshReviewRows, updateReviewSelection, refreshReviewEditor, finishReviewEdit,
@@ -68,6 +69,8 @@ export class RevisionUI {
     this.ruleDrafts = new Map();
     this.ruleOriginal = null;
     this.expandedRoundId = null;
+    this.errorLogOpen = false;
+    this.errorLogCopyText = '';
     this.scopeDraft = null;
     this.scopeMode = null;
     this.ruleImport = null;
@@ -207,6 +210,7 @@ export class RevisionUI {
     this.dialog.addEventListener('close', () => {
       this.closePopoverMenu(false);
       this.scopeDraft = null;
+      this.errorLogCopyText = '';
       this.endPanelSession();
       document.documentElement.style.overflow = this.scrollLock?.html ?? '';
       document.body.style.overflow = this.scrollLock?.body ?? '';
@@ -265,7 +269,16 @@ export class RevisionUI {
     this.badge();
   }
 
-  async run(action) { try { await action(); } catch (error) { if (!isDetectionCancelled(error)) this.say(error.message, true); } }
+  async run(action) {
+    try {
+      await action();
+    } catch (error) {
+      if (!isDetectionCancelled(error)) {
+        if (isUnexpectedRuntimeError(error)) recordError('ui.action', error, { screen: this.screen });
+        this.say(error.message, true);
+      }
+    }
+  }
   say(text, error = false) {
     const el = this.dialog.querySelector('.tr-status');
     const modals = [this.ruleModal, this.groupModal, this.presetModal, this.scopeModal, this.importModal, this.sourceModal];
@@ -418,6 +431,8 @@ export class RevisionUI {
     this.c.resetBaseline?.();
     this.say('');
     this.expandedRoundId = null;
+    this.errorLogOpen = false;
+    this.errorLogCopyText = '';
     this.c.selectedId = null;
     this.screen = 'review';
     this.scrollPositions?.clear();
@@ -1030,6 +1045,7 @@ export class RevisionUI {
       this.scopeDraft = null;
       this.closePopoverMenu?.(false);
       if (!['rules', 'character-rules'].includes(data.screen)) { this.ruleDeleteMode = false; this.ruleDeleteIds.clear(); }
+      if (data.screen !== 'settings') this.errorLogCopyText = '';
       this.screen = data.screen; this.say('');
       if (previousScreen !== data.screen && this.scrollPositions) {
         const key = this.currentScrollKey();

@@ -1,6 +1,7 @@
 import { scan, validateRule, LIMITS } from './engine.js';
 import { resolveParts } from './regex-support.js';
 import { resolveRuleExecution } from './rule-groups.js';
+import { recordError } from './error-log.js';
 
 let workerState = null;
 let workerQueue = Promise.resolve();
@@ -11,7 +12,11 @@ async function ensureWorker() {
   const url = new URL('./regex-worker.js', import.meta.url);
   const node = Boolean(globalThis.process?.versions?.node);
   const WorkerClass = node ? (await import('node:worker_threads')).Worker : globalThis.Worker;
-  if (!WorkerClass) throw new Error('此浏览器不支持独立正则任务，请更新浏览器。');
+  if (!WorkerClass) {
+    const err = new Error('此浏览器不支持独立正则任务，请更新浏览器。');
+    recordError('scanner.worker', err);
+    throw err;
+  }
   const worker = new WorkerClass(url, { type: 'module' });
   const state = { worker, node, pending: null };
   const failActive = error => {
@@ -35,15 +40,25 @@ async function ensureWorker() {
   };
   if (node) {
     worker.on('message', receive);
-    worker.on('error', error => failActive(error));
+    worker.on('error', error => {
+      recordError('scanner.worker', error);
+      failActive(error);
+    });
     worker.on('exit', code => {
-      if (state.pending) failActive(new Error(`正则任务意外结束（${code}）。`));
-      else if (workerState === state) workerState = null;
+      if (state.pending) {
+        const err = new Error(`正则任务意外结束（${code}）。`);
+        recordError('scanner.worker', err, { code });
+        failActive(err);
+      } else if (workerState === state) workerState = null;
     });
     worker.unref?.();
   } else {
     worker.onmessage = e => receive(e.data);
-    worker.onerror = () => failActive(new Error('正则任务加载失败，请确认插件更新完整。'));
+    worker.onerror = () => {
+      const err = new Error('正则任务加载失败，请确认插件更新完整。');
+      recordError('scanner.worker', err);
+      failActive(err);
+    };
   }
   workerState = state;
   return state;
@@ -73,7 +88,9 @@ function runOnWorker(payload, timeout) {
       state.pending = null;
       if (workerState === state) workerState = null;
       state.worker.terminate();
-      reject(new Error('正则检测超时，已停止；请简化表达式后重试。'));
+      const err = new Error('正则检测超时，已停止；请简化表达式后重试。');
+      recordError('scanner.timeout', err, { timeoutMs: timeout });
+      reject(err);
     }, timeout);
     state.pending = { id, resolve, reject, timer };
     try {
@@ -82,6 +99,7 @@ function runOnWorker(payload, timeout) {
       clearTimeout(timer);
       state.pending = null;
       if (state.node) state.worker.unref?.();
+      recordError('scanner.postMessage', error);
       reject(error);
     }
   });

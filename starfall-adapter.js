@@ -1,10 +1,12 @@
 import { RevisionController, SaveConflictError, KEY, messageRole, clone, chatKey } from './controller.js';
 import { textKey } from './history-store.js';
 import { RevisionUI } from './ui.js';
+import { ruleStore } from './ui-rules-panel.js';
 import { attachAutoDetection } from './auto-detection.js';
 import { collectRegex } from './regex-worker.js';
 import { stringifyRuleSet } from './rule-transfer.js';
 import { createSubmodal, button } from './ui-primitives.js';
+import { initErrorLogSession, recordError } from './error-log.js';
 
 const SETTINGS_KEY = 'tr_sf_settings_v1';
 const META_PREFIX = 'tr_sf_meta_v1:';
@@ -72,7 +74,13 @@ function createStorageManager() {
   let flushTimer = null;
   let pendingTrailing = false;
   const doFlush = () => {
-    try { globalThis.localStorage?.__starfallFlush?.()?.catch?.(() => { }); } catch { }
+    try {
+      globalThis.localStorage?.__starfallFlush?.()?.catch?.(err => {
+        recordError('starfall.storage', err, { op: 'flush' });
+      });
+    } catch (err) {
+      recordError('starfall.storage', err, { op: 'flush' });
+    }
   };
   const flush = (immediate = false) => {
     if (immediate) {
@@ -100,7 +108,8 @@ function createStorageManager() {
       globalThis.localStorage?.setItem?.(key, JSON.stringify(value));
       flush(immediate);
       return true;
-    } catch {
+    } catch (err) {
+      recordError('starfall.storage', err, { op: 'write' });
       return false;
     }
   };
@@ -185,6 +194,9 @@ async function fetchStarfallMessages({ throwOnError = false } = {}) {
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
     }
+  }
+  if (lastError) {
+    recordError('starfall.fetchMessages', lastError, { throwOnError: Boolean(throwOnError) });
   }
   if (throwOnError) {
     throw lastError || new Error('无法读取星落对话消息。');
@@ -313,12 +325,14 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
     const metaKey = `${META_PREFIX}${chatId}`;
     try {
       if (!hadKey) {
-        globalThis.localStorage?.removeItem?.(metaKey);
+        globalThis.localStorage.removeItem(metaKey);
         storage.flush(true);
-      } else {
-        storage.writeJson(metaKey, clone(value || {}), true);
+        return true;
       }
+      if (storage.writeJson(metaKey, clone(value || {}), true)) return true;
     } catch { }
+    globalThis.toast?.('error', '星落修订记录未能保存到本地，刷新后记录可能不完整。');
+    return false;
   };
 
   const restoreLastMeta = chatId => {
@@ -369,12 +383,21 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
       if (typeof globalThis.substituteParams === 'function') return globalThis.substituteParams(macro);
       return String(macro ?? '');
     },
+    capabilities: { detachedMessageUpdate: true },
     updateMessageBlock(messageId, message) {
       dirtyMessages.set(messageId, message);
       const uid = message?.extra?.[KEY]?.id;
       if (uid && message.__sfUidKey) {
         uidMap[message.__sfUidKey] = uid;
         storage.writeJson(`${UIDS_PREFIX}${context.chatId}`, uidMap);
+      }
+    },
+    persistMetadata() {
+      const hasMeta = Boolean(context.chatMetadata && Object.keys(context.chatMetadata).length);
+      if (!writeMetaSnapshot(context.chatId, hasMeta, context.chatMetadata || {})) return false;
+      confirmedMeta = { chatId: context.chatId, hadKey: hasMeta, value: clone(context.chatMetadata || {}) };
+      if (lastMetaBackup.chatId === context.chatId) {
+        lastMetaBackup = { chatId: null, hadKey: false, value: null };
       }
     },
     async saveChat() {
@@ -392,7 +415,10 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
         value: rawPrev ? readJson(metaKey, {}) : null,
       };
       storage.writeJson(metaKey, context.chatMetadata || {}, true);
-      if (!dirtyMessages.size) return true;
+      if (!dirtyMessages.size) {
+        if (!hasPendingConflict(context.chatId)) confirmedMeta = readMetaSnapshot(context.chatId);
+        return true;
+      }
       const updates = [...dirtyMessages.values()]
         .filter(m => m && m.mes !== m.__sfSyncedMes)
         .map(m => ({
@@ -401,7 +427,10 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
           message: m.mes,
         }));
       try {
-        if (!updates.length) return true;
+        if (!updates.length) {
+          if (!hasPendingConflict(context.chatId)) confirmedMeta = readMetaSnapshot(context.chatId);
+          return true;
+        }
         if (typeof globalThis.setChatMessages === 'function') {
           await globalThis.setChatMessages(updates, { refresh: 'affected' });
         } else if (typeof globalThis.setChatMessage === 'function') {
@@ -485,39 +514,48 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
     return null;
   };
 
-  const reconcileMetadataAfterConflict = (chatId = context.chatId) => {
+  const reconcileMetadataAfterConflict = (chatId = context.chatId, pending = null) => {
     if (lastMetaBackup.chatId === chatId) {
       lastMetaBackup = { chatId: null, hadKey: false, value: null };
     }
-    if (confirmedMeta.chatId === chatId) {
-      const restored = confirmedMeta.hadKey ? clone(confirmedMeta.value || {}) : {};
-      context.chatMetadata = restored;
-      writeMetaSnapshot(chatId, confirmedMeta.hadKey, restored);
-      return context.chatMetadata;
-    }
-    const snapshot = readMetaSnapshot(chatId);
+    const known = confirmedMeta.chatId === chatId;
+    const snapshot = known ? confirmedMeta : readMetaSnapshot(chatId);
     const meta = snapshot.hadKey ? clone(snapshot.value || {}) : {};
-    if (meta?.[KEY] && Array.isArray(meta[KEY].rounds)) {
-      meta[KEY].rounds = meta[KEY].rounds.filter(round => {
-        if (typeof round?.expectedKey !== 'string') return true;
+    // A single save updates a round by id. Batch records merge by floor and version.
+    if (pending && pending.kind !== 'cleanup' && Array.isArray(meta[KEY]?.rounds)) {
+      const singleId = pending.round?.id ?? pending.identity?.id;
+      const targets = pending.items?.length ? pending.items : [pending.round ?? pending.identity];
+      const prior = pending.localPreMeta?.rounds ?? [];
+      const affected = round => singleId ? round.id === singleId : targets.some(item =>
+        item?.versionKey != null && item.versionKey === round.versionKey &&
+        (item.messageUid && round.messageUid
+          ? item.messageUid === round.messageUid : item.messageId != null && item.messageId === round.messageId));
+      meta[KEY].rounds = meta[KEY].rounds.flatMap(round => {
+        if (typeof round?.expectedKey !== 'string' || !affected(round)) return [round];
         const msg = findRoundTargetMessage(context.chat, round);
-        return Boolean(msg && textKey(msg.mes) === round.expectedKey);
+        if (msg && textKey(msg.mes) === round.expectedKey) return [round];
+        const prev = round.id && prior.find(entry => entry?.id === round.id && entry.log?.length);
+        return prev ? [clone(prev)] : [];
       });
+      if (known && !meta[KEY].rounds.length && !meta[KEY].cleanupHistory?.length) delete meta[KEY];
     }
     context.chatMetadata = meta;
-    writeMetaSnapshot(chatId, snapshot.hadKey, meta);
-    confirmedMeta = { chatId, hadKey: snapshot.hadKey, value: clone(meta) };
+    const hadKey = Object.keys(meta).length > 0;
+    if (writeMetaSnapshot(chatId, hadKey, meta)) {
+      confirmedMeta = { chatId, hadKey, value: clone(meta) };
+    }
     return context.chatMetadata;
   };
 
   const verifyStarfallSave = async (c, round, text, before, requireRecord = false, options = {}) => {
     assertSameChat(c.chatId);
     const savedMeta = readJson(`${META_PREFIX}${c.chatId}`, {});
-    const expectedRecord = c.chatMetadata?.[KEY]?.rounds?.find(item => item.id === round.id);
+    const expected = options.expectedMeta ?? c.chatMetadata?.[KEY];
+    const expectedRecord = expected?.rounds?.find(item => item.id === round.id);
     const savedRecord = savedMeta?.[KEY]?.rounds?.find(item => item.id === round.id);
     const recordMatches = Boolean(expectedRecord && savedRecord) &&
       JSON.stringify(savedRecord) === JSON.stringify(expectedRecord) &&
-      JSON.stringify(savedMeta?.[KEY]) === JSON.stringify(c.chatMetadata?.[KEY]);
+      JSON.stringify(savedMeta?.[KEY]) === JSON.stringify(expected);
     const mode = options.mode ?? (before === undefined ? 'review-status' : 'body');
     if (requireRecord) {
       if (!recordMatches) throw new SaveConflictError('old', '本地记录尚未保存这次检测或审阅状态。');
@@ -572,7 +610,9 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
       const remaining = deadline - Date.now();
       if (!shouldPoll || remaining <= 0) {
         if (shouldPoll) restoreLastMeta(c.chatId);
-        throw new SaveConflictError('old', '星落尚未保存这次修改。');
+        const conflictErr = new SaveConflictError('old', '星落尚未保存这次修改。');
+        if (shouldPoll) recordError('starfall.verifySave', conflictErr, { timeout: true, batch: false, status: conflictErr.status });
+        throw conflictErr;
       }
       await sleep(Math.min(verifyPollMs, remaining));
     }
@@ -642,9 +682,13 @@ export function createStarfallHost({ verifyTimeoutMs = 4000, verifyBatchTimeoutM
         assertSameChat(c.chatId);
         if (allBefore && items.length > 0 && resolvedLocalMsgs.length === items.length) {
           restoreLastMeta(c.chatId);
-          throw new SaveConflictError('old', '星落仍为修改前旧稿。');
+          const conflictErr = new SaveConflictError('old', '星落仍为修改前旧稿。');
+          recordError('starfall.verifySave', conflictErr, { timeout: true, batch: true, status: conflictErr.status });
+          throw conflictErr;
         }
-        throw new SaveConflictError('diverged', '星落正文与本地保存状态不一致。');
+        const conflictErr = new SaveConflictError('diverged', '星落正文与本地保存状态不一致。');
+        recordError('starfall.verifySave', conflictErr, { timeout: true, batch: true, status: conflictErr.status });
+        throw conflictErr;
       }
       await sleep(Math.min(verifyPollMs, remaining));
     }
@@ -694,19 +738,27 @@ function setupExportModal(ui) {
     },
   });
   const openExport = () => {
-    const text = stringifyRuleSet(ui.c.settings());
+    const store = ruleStore(ui);
+    const settings = ui.c.settings();
+    const payload = store.scope === 'character'
+      ? { rules: store.rules, ruleGroups: store.groups, ungroupedEnabled: store.ungroupedEnabled, ruleExecution: 'review' }
+      : settings;
+    const text = stringifyRuleSet(payload);
     const escText = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    modal.querySelector('.tr-modal-body').innerHTML = `<p class="tr-meta">已导出 ${ui.c.settings().rules.length} 条规则（不含聊天记录）。点击下方按钮复制，或尝试下载保存。</p><textarea class="tr-sf-export-text" readonly>${escText}</textarea><div class="tr-form-actions">${button('关闭', 'data-action="cancel-sf-export"')}${button('复制 JSON', 'class="tr-primary" data-action="sf-copy-export"')}</div>`;
+    const filename = payload.activeBodyPresetName
+      ? `${payload.activeBodyPresetName.replace(/[\\/:*?"<>|]/g, '_')}.json`
+      : `${store.exportPrefix}-${new Date().toISOString().slice(0, 10)}.json`;
+    modal.querySelector('.tr-modal-body').innerHTML = `<p class="tr-meta">已导出 ${store.rules.length} 条规则（不含聊天记录）。点击下方按钮复制，或尝试下载保存。</p><textarea class="tr-sf-export-text" readonly>${escText}</textarea><div class="tr-form-actions">${button('关闭', 'data-action="cancel-sf-export"')}${button('复制 JSON', 'class="tr-primary" data-action="sf-copy-export"')}</div>`;
     if (!modal.open) modal.showModal();
     try {
       const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
       const link = document.createElement('a');
       link.href = url;
-      link.download = `词句修订-规则-${new Date().toISOString().slice(0, 10)}.json`;
+      link.download = filename;
       document.body.append(link);
       link.click();
       link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 0);
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
     } catch { }
   };
   return { modal, openExport };
@@ -726,6 +778,7 @@ function injectSyncNavButton(ui) {
 
 export async function initStarfall() {
   if (globalThis.__TR_STARFALL_INSTANCE__) return globalThis.__TR_STARFALL_INSTANCE__;
+  initErrorLogSession({ env: 'starfall' });
   globalThis.__TR_REGEX_RUNNER__ = collectRegex;
   ensureSessionStorage();
   ensureViewportMeta();
@@ -775,9 +828,10 @@ export async function initStarfall() {
 
   const host = createStarfallHost();
   const c = new RevisionController(() => host.context, host.verifyStarfallSave, { verifyBatchSave: host.verifyStarfallBatchSave });
-  host.setHasPendingConflict(chatId => Boolean(
-    c.pendingSave && c.pendingSave.chatKey === JSON.stringify([host.context.groupId ?? null, host.context.characterId ?? null, chatId])
-  ));
+  host.setHasPendingConflict(chatId => {
+    const key = JSON.stringify([host.context.groupId ?? null, host.context.characterId ?? null, chatId]);
+    return Boolean(c.pendingByChat?.has?.(key) || (c.pendingSave && c.pendingSave.chatKey === key));
+  });
   c.resolvePendingWithServer = async () => {
     if (c.busy) throw new Error('正在处理，请稍候。');
     const pending = c.pendingSave;
@@ -789,7 +843,7 @@ export async function initStarfall() {
       if (chatKey(host.context) !== pending.chatKey) {
         throw new Error('当前聊天已切换，无法解除保存冲突。');
       }
-      host.reconcileMetadataAfterConflict(host.context.chatId);
+      host.reconcileMetadataAfterConflict(host.context.chatId, pending);
       c.runtimeRounds.clear();
       c.resetBaseline(host.context);
       c.pendingSave = null;
@@ -855,6 +909,7 @@ export async function initStarfall() {
     if (action === 'export-rules') {
       e.preventDefault();
       e.stopPropagation();
+      ui.closePopoverMenu?.(false);
       ui.run(() => openExport());
       return;
     }
@@ -913,7 +968,9 @@ export async function initStarfall() {
     const eventName = host.context.eventTypes[eventKey];
     if (!eventName || typeof globalThis.eventOn !== 'function') return;
     globalThis.eventOn(eventName, (...args) => {
-      eventTail = eventTail.then(() => fn(eventName, ...args)).catch(() => { });
+      eventTail = eventTail.then(() => fn(eventName, ...args)).catch(error => {
+        recordError('starfall.event', error, { eventName });
+      });
     });
   };
   const waitForWrites = async () => {
@@ -968,6 +1025,7 @@ export async function initStarfall() {
   try {
     await ui.open();
   } catch (err) {
+    recordError('starfall.init', err);
     if (!c.pendingSave) throw err;
     ui.say(err.message, true);
   }
@@ -979,8 +1037,8 @@ export async function initStarfall() {
 
 if (typeof document !== 'undefined' && !globalThis.__TR_STARFALL_NO_AUTO_INIT__) {
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => { initStarfall().catch(console.error); }, { once: true });
+    document.addEventListener('DOMContentLoaded', () => { initStarfall().catch(err => { recordError('starfall.init', err); console.error(err); }); }, { once: true });
   } else {
-    initStarfall().catch(console.error);
+    initStarfall().catch(err => { recordError('starfall.init', err); console.error(err); });
   }
 }

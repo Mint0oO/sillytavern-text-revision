@@ -5,6 +5,7 @@ import { HISTORY_FORMAT_VERSION, compactRound, boundHistory, migrateRounds, upse
 import { effectiveRules, legacyPriorityValues, legacyPriorityRules, migrateRulePriorities } from './rule-groups.js';
 import { buildCleanupText, cleanupRulesKey, cleanupSummaryForScan } from './cleanup-engine.js';
 import { ensureBodyPresets } from './body-presets.js';
+import { markErrorLogged, recordError } from './error-log.js';
 
 export const KEY = 'text_revision';
 export const clone = value => structuredClone(value);
@@ -202,8 +203,9 @@ function safeUpdateMessageBlock(c, index, message) {
   if (!c.capabilities?.detachedMessageUpdate && !isFloorRenderedInDom(index)) return;
   try {
     c.updateMessageBlock(index, message);
-  } catch {
+  } catch (error) {
     // Host DOM rendering errors (e.g. offscreen/truncated floors or modified themes) must never abort saves or rollbacks.
+    recordError('controller.updateMessageBlock', error, { index });
   }
 }
 
@@ -211,8 +213,9 @@ async function safeEmitMessageEvent(c, type, index) {
   if (!type || typeof c?.eventSource?.emit !== 'function') return;
   try {
     await c.eventSource.emit(type, index);
-  } catch {
+  } catch (error) {
     // Third-party listener errors must not trap saves; assertStable/checkStable validates state immediately after.
+    recordError('controller.emitEvent', error, { eventType: type, index });
   }
 }
 
@@ -227,15 +230,22 @@ function buildServerBody(c) {
 
 async function fetchServerChat(c) {
   const { url, body } = buildServerBody(c);
-  const response = await fetch(url, {
-    method: 'POST', headers: c.getRequestHeaders(), cache: 'no-store', body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok) throw new Error('无法读取已保存的聊天，请检查网络。');
-  const saved = await response.json();
-  if (!Array.isArray(saved)) throw new Error('服务器返回的聊天格式异常。');
-  const metadata = saved.find(item => item?.chat_metadata)?.chat_metadata ?? {};
-  const messages = saved.filter(m => typeof m?.mes === 'string');
-  return { saved, metadata, messages };
+  let httpStatus;
+  try {
+    const response = await fetch(url, {
+      method: 'POST', headers: c.getRequestHeaders(), cache: 'no-store', body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+    });
+    httpStatus = response.status;
+    if (!response.ok) throw new Error('无法读取已保存的聊天，请检查网络。');
+    const saved = await response.json();
+    if (!Array.isArray(saved)) throw new Error('服务器返回的聊天格式异常。');
+    const metadata = saved.find(item => item?.chat_metadata)?.chat_metadata ?? {};
+    const messages = saved.filter(m => typeof m?.mes === 'string');
+    return { saved, metadata, messages };
+  } catch (error) {
+    recordError('controller.fetchServerChat', error, { endpoint: url, httpStatus });
+    throw error;
+  }
 }
 
 function locateServerMessageForItem(messages, item) {
@@ -444,7 +454,10 @@ export class RevisionController {
       for (const value of Array.isArray(saved) ? saved : [saved]) {
         if (value?.chatKey && (typeof value.text === 'string' || Array.isArray(value.items))) pending.set(value.chatKey, value);
       }
-    } catch { /* Session storage may be unavailable. */ }
+    } catch (error) {
+      /* Session storage may be unavailable. */
+      recordError('controller.loadPendingState', error);
+    }
     return pending;
   }
   savePendingState() {
@@ -498,7 +511,8 @@ export class RevisionController {
       }
       if (entries.length) sessionStorage.setItem('henge-pending-save-v1', JSON.stringify(entries.length === 1 ? entries[0] : entries));
       else sessionStorage.removeItem('henge-pending-save-v1');
-    } catch {
+    } catch (error) {
+      recordError('controller.pendingStorage', error);
       this.onChange({ type: 'pending-storage-failed' });
     }
   }
@@ -700,9 +714,12 @@ export class RevisionController {
       this.recordSaveError = null;
     } catch (error) {
       if (isDetectionCancelled(error)) throw error;
+      recordError('controller.persistDraft', error);
       this.recordSaveError = error.message;
       this.onChange({ type: 'record-save-failed' });
-      throw new Error(`检测记录尚未可靠保存：${error.message}`);
+      const wrapped = new Error(`检测记录尚未可靠保存：${error.message}`);
+      markErrorLogged(wrapped);
+      throw wrapped;
     }
   }
   async confirmPendingSave() {
@@ -787,7 +804,11 @@ export class RevisionController {
       const c = this.context();
       let serverData = null;
       if (isMulti) {
-        if (!this.verifyBatchSave) throw new Error('当前环境不支持批量保存确认。');
+        if (!this.verifyBatchSave) {
+          const err = new Error('当前环境不支持批量保存确认。');
+          recordError('controller.confirmPendingSave', err, { kind });
+          throw err;
+        }
         serverData = await this.verifyBatchSave(c, pending, pending.expectedMeta, { serverBaseMeta: pending.serverBaseMeta, serverBaseMetaKnown: pending.serverBaseMetaKnown, localPreMeta: pending.localPreMeta });
       } else {
         pending.round ??= this.history().find(item => item.id === pending.identity?.id) ?? { chatKey: pending.chatKey, ...pending.identity };
@@ -891,7 +912,9 @@ export class RevisionController {
         if (!clean) {
           pending.status = 'diverged';
           this.savePendingState();
-          throw new Error('回滚时部分内容无法确认恢复，已保持冲突保护，请核对后选择以服务器为准。');
+          const wrapped = new Error('回滚时部分内容无法确认恢复，已保持冲突保护，请核对后选择以服务器为准。');
+          recordError('controller.confirmPendingSave', wrapped, { status: 'rollback-unclean', kind });
+          throw wrapped;
         }
         const metaAfter = liveC.chatMetadata?.[KEY] ?? null;
         liveC.persistMetadata?.();
@@ -904,9 +927,15 @@ export class RevisionController {
       if (error instanceof SaveConflictError && error.status === 'diverged') {
         pending.status = 'diverged';
         this.savePendingState();
-        throw new Error('服务器正文与本地修改均不同。请复制当前建议并在酒馆中核对，或选择以服务器正文为准并解除锁定。');
+        recordError('controller.confirmPendingSave', error, { status: 'diverged', kind });
+        const wrapped = new Error('服务器正文与本地修改均不同。请复制当前建议并在酒馆中核对，或选择以服务器正文为准并解除锁定。');
+        markErrorLogged(wrapped);
+        throw wrapped;
       }
-      throw new Error(`仍无法确认服务器状态：${error.message}`);
+      recordError('controller.confirmPendingSave', error, { status: error?.status ?? 'unconfirmed', kind });
+      const wrapped = new Error(`仍无法确认服务器状态：${error.message}`);
+      markErrorLogged(wrapped);
+      throw wrapped;
     } finally {
       this.busy = false;
       this.onChange();
@@ -972,6 +1001,9 @@ export class RevisionController {
       this.pendingSave = null;
       this.savePendingState();
       return { reloaded };
+    } catch (error) {
+      if (!isDetectionCancelled(error)) recordError('controller.resolvePendingWithServer', error);
+      throw error;
     } finally {
       this.busy = false;
       this.onChange();
@@ -1122,7 +1154,10 @@ export class RevisionController {
         };
         this.savePendingState();
       }
-      throw new Error(`未能确认审阅状态已保存。${error.message}`);
+      recordError('controller.finishReview', error, { status: error?.status });
+      const wrapped = new Error(`未能确认审阅状态已保存。${error.message}`);
+      markErrorLogged(wrapped);
+      throw wrapped;
     } finally {
       this.busy = false;
       this.onChange();
@@ -1305,7 +1340,10 @@ export class RevisionController {
             };
             this.savePendingState();
           }
-          throw new Error(`未能确认保存成功，修改建议仍保留。${error.message}`);
+          recordError('controller.commit', error, { status: error?.status });
+          const wrapped = new Error(`未能确认保存成功，修改建议仍保留。${error.message}`);
+          markErrorLogged(wrapped);
+          throw wrapped;
         }
       }, round.chatKey);
     } finally {
@@ -1512,7 +1550,10 @@ export class RevisionController {
             };
             this.savePendingState();
           }
-          throw new Error(`${errorPrefix}${error.message}`);
+          recordError('controller.commitBatch', error, { status: error?.status, kind });
+          const wrapped = new Error(`${errorPrefix}${error.message}`);
+          markErrorLogged(wrapped);
+          throw wrapped;
         }
       }, targetChatKey);
     } finally {

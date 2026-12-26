@@ -898,7 +898,7 @@ test('starfall button-click saving works without native form submit, shows inlin
   assert.ok(JSON.parse(storageMap.get('tr_sf_settings_v1')).ruleGroups.some(g => g.name === '星落测试组'));
 
   // 4) Create a preset via preset menu + save-preset button click (no form submit event).
-  inst.ui.dialog.querySelector('[data-action="toggle-preset-menu"]').click();
+  (inst.ui.dialog.querySelector('[data-action="toggle-preset-actions"]') || inst.ui.dialog.querySelector('[data-action="toggle-preset-menu"]')).click();
   await new Promise(resolve => setTimeout(resolve, 10));
   inst.ui.dialog.querySelector('[data-action="create-body-preset"]').click();
   await new Promise(resolve => setTimeout(resolve, 10));
@@ -1520,4 +1520,372 @@ test('starfall verifyStarfallBatchSave rolls back to old on all-before timeout a
     await assert.rejects(() => c.commitBatch(scan2), /星落正文与本地保存状态不一致/);
     assert.equal(c.pendingSave?.status, 'diverged');
   });
+});
+
+test('starfall post-reload old rollback persists metadata and conflict reconcile discards temporary manual edits', async () => {
+  const { createStarfallHost } = await import('../starfall-adapter.js');
+  const { RevisionController, KEY } = await import('../controller.js');
+  const { stageEdit } = await import('../ui-drafts.js');
+
+  // Part 1: Post-reload confirmPendingSave hitting 'old' persists rolled-back chatMetadata to localStorage.
+  const storageMap = new Map();
+  const sessionMap = new Map();
+  const backing = [
+    { db_id: 700, message_id: 0, role: 'assistant', message: '开场白。', swipe_id: 0, swipes: ['开场白。'] },
+    { db_id: 701, message_id: 1, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
+    { db_id: 702, message_id: 2, role: 'assistant', message: '她极其紧张。', swipe_id: 0, swipes: ['她极其紧张。'] },
+  ];
+  let failRead = false;
+
+  await withPatchedGlobals({
+    localStorage: makeMemStorage(storageMap),
+    sessionStorage: makeMemStorage(sessionMap),
+    SillyTavern: {
+      chatId: '88',
+      getCurrentChatId: () => '88',
+      getContext: () => ({ name1: 'U', name2: 'C', chatId: '88', characters: [{ name: 'C', avatar: '' }] }),
+    },
+    getLastMessageId: async () => backing.length - 1,
+    getChatMessagesAsync: async () => {
+      if (failRead) throw new Error('网络读取失败');
+      return structuredClone(backing);
+    },
+    setChatMessages: async () => true,
+  }, async () => {
+    const host1 = createStarfallHost({ verifyTimeoutMs: 40, verifyPollMs: 10 });
+    const c1 = new RevisionController(() => host1.context, host1.verifyStarfallSave, { verifyBatchSave: host1.verifyStarfallBatchSave });
+    await host1.syncChat();
+    const r = await c1.detect(1);
+    failRead = true;
+    await assert.rejects(() => c1.commit(r), /网络读取失败/);
+    assert.equal(c1.pendingSave?.status, 'unconfirmed');
+    assert.ok(JSON.parse(storageMap.get('tr_sf_meta_v1:88'))[KEY].rounds.some(x => x.id === r.id && x.reviewed));
+
+    // Simulate reload: fresh host has empty lastMetaBackup.
+    failRead = false;
+    const host2 = createStarfallHost({ verifyTimeoutMs: 40, verifyPollMs: 10 });
+    const c2 = new RevisionController(() => host2.context, host2.verifyStarfallSave, { verifyBatchSave: host2.verifyStarfallBatchSave });
+    await host2.syncChat();
+    const res = await c2.confirmPendingSave();
+    assert.equal(res.status, 'old');
+    assert.equal(c2.pendingSave, null);
+    const savedAfterRollback = JSON.parse(storageMap.get('tr_sf_meta_v1:88'))[KEY].rounds.find(x => x.id === r.id);
+    assert.equal(savedAfterRollback?.reviewed, undefined);
+
+    // Part 2: 0.9.94 discards temporary manual edits; persistDraft and reconcileMetadataAfterConflict must not resurrect them.
+    const rDraft = await c2.detect(2);
+    stageEdit(rDraft.groups[0], '她平静下来。');
+    await c2.persistDraft();
+    const persistedBeforeConflict = JSON.parse(storageMap.get('tr_sf_meta_v1:88'));
+    assert.equal(persistedBeforeConflict[KEY].rounds.find(x => x.id === rDraft.id)?.groups?.[0]?.draft, '');
+
+    // Even if storage contains a stale unapplied draft, conflict reconcile restores confirmed clean metadata and preserves confirmed history.
+    const polluted = structuredClone(persistedBeforeConflict);
+    const pollutedFloor2 = polluted[KEY].rounds.find(x => x.id === rDraft.id);
+    pollutedFloor2.groups[0].manual = true;
+    pollutedFloor2.groups[0].userEdited = true;
+    pollutedFloor2.groups[0].draft = '旧临时草稿。';
+    storageMap.set('tr_sf_meta_v1:88', JSON.stringify(polluted));
+
+    backing[1].message = '第三方正文。';
+    backing[1].swipes = ['第三方正文。'];
+    await host2.syncChat();
+    host2.reconcileMetadataAfterConflict('88');
+    const reconciled = JSON.parse(storageMap.get('tr_sf_meta_v1:88'))[KEY].rounds;
+    assert.ok(reconciled.some(x => x.id === r.id), 'keep confirmed history even if a floor changed');
+    const keptClean = reconciled.find(x => x.id === rDraft.id);
+    assert.ok(keptClean, 'confirmed unaffected floor round should remain');
+    assert.equal(keptClean.groups[0].manual, false);
+    assert.notEqual(keptClean.groups[0].draft, '旧临时草稿。');
+    assert.notEqual(keptClean.groups[0].draft, '她平静下来。');
+
+    const stale = reconciled.find(item => item.id === r.id);
+    const other = { ...stale, id: 'other-version', versionKey: 'other-version', expectedKey: 'stale' };
+    host2.context.chatMetadata[KEY].rounds.push(other);
+    host2.context.persistMetadata();
+    const prior = { ...stale, log: [{ before: '旧文', after: '已确认' }] };
+    host2.reconcileMetadataAfterConflict('88', {
+      kind: 'batch', items: [stale], localPreMeta: { rounds: [prior] },
+    });
+    const restored = host2.context.chatMetadata[KEY].rounds;
+    assert.deepEqual(restored.find(item => item.id === stale.id), prior);
+    assert.deepEqual(restored.find(item => item.id === other.id), other);
+
+    host2.reconcileMetadataAfterConflict('88', { kind: 'single', identity: { id: r.id }, items: [stale] });
+    const remaining = JSON.parse(storageMap.get('tr_sf_meta_v1:88'))[KEY].rounds;
+    assert.ok(!remaining.some(item => item.id === r.id));
+    assert.ok(remaining.some(item => item.id === other.id));
+    assert.ok(remaining.some(item => item.id === rDraft.id));
+  });
+});
+
+test('starfall verifyStarfallSave checks expectedMeta snapshot consistency', async () => {
+  const { createStarfallHost } = await import('../starfall-adapter.js');
+  const { RevisionController, KEY } = await import('../controller.js');
+
+  const storageMap = new Map();
+  const backing = [
+    { db_id: 710, message_id: 0, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
+  ];
+
+  await withPatchedGlobals({
+    localStorage: makeMemStorage(storageMap),
+    sessionStorage: makeMemStorage(),
+    document: { getElementById: id => id === 'chat' ? { querySelector: () => null } : null },
+    SillyTavern: {
+      chatId: '89',
+      getCurrentChatId: () => '89',
+      getContext: () => ({ name1: 'U', name2: 'C', chatId: '89', characters: [{ name: 'C', avatar: '' }] }),
+    },
+    getLastMessageId: async () => 0,
+    getChatMessagesAsync: async () => structuredClone(backing),
+    setChatMessages: async updates => {
+      for (const item of updates) {
+        if (item.message_id === 0) {
+          backing[0].message = item.message;
+          backing[0].swipes = [item.message];
+        }
+      }
+      return true;
+    },
+  }, async () => {
+    const host = createStarfallHost({ verifyTimeoutMs: 40, verifyPollMs: 10 });
+    const c = new RevisionController(() => host.context, host.verifyStarfallSave, { verifyBatchSave: host.verifyStarfallBatchSave });
+    await host.syncChat();
+    const r = await c.detect(0);
+    await c.commit(r);
+
+    assert.equal(backing[0].message, '他疲惫。');
+    const savedMeta = JSON.parse(storageMap.get('tr_sf_meta_v1:89'))[KEY];
+    // Mutating in-memory chatMetadata must not fool verifyStarfallSave when options.expectedMeta matches storage.
+    host.context.chatMetadata[KEY] = { formatVersion: 2, total: 999, rounds: [] };
+    const okRes = await host.verifyStarfallSave(host.context, r, '他疲惫。', '他极其疲惫。', false, {
+      mode: 'body',
+      expectedMeta: savedMeta,
+    });
+    assert.deepEqual(okRes.metadata[KEY], savedMeta);
+
+    // Conversely, if storage differs from options.expectedMeta, verifyStarfallSave must reject as diverged.
+    const differentExpected = structuredClone(savedMeta);
+    differentExpected.total = 999;
+    await assert.rejects(
+      () => host.verifyStarfallSave(host.context, r, '他疲惫。', '他极其疲惫。', false, {
+        mode: 'body',
+        expectedMeta: differentExpected,
+      }),
+      err => err?.name === 'SaveConflictError' && err.status === 'diverged',
+    );
+  });
+});
+
+test('starfall export distinguishes body and character rules, closes popover menu, and uses preset filename', async () => {
+  const built = buildStarfall();
+  const bundleCode = fs.readFileSync(built.jsOut, 'utf8');
+  const doc = createDomStub();
+  const downloads = [];
+  const origCreateElement = doc.createElement.bind(doc);
+  doc.createElement = tag => {
+    const el = origCreateElement(tag);
+    if (String(tag).toLowerCase() === 'a') {
+      const origClick = el.click.bind(el);
+      el.click = () => {
+        downloads.push({ download: el.download, href: el.href });
+        return origClick();
+      };
+    }
+    return el;
+  };
+
+  const storageMap = new Map();
+  const timers = new Set();
+  const trackedSetTimeout = (fn, ms, ...args) => {
+    const id = setTimeout((...a) => { timers.delete(id); fn(...a); }, ms, ...args);
+    id.unref?.();
+    timers.add(id);
+    return id;
+  };
+  const trackedClearTimeout = id => {
+    timers.delete(id);
+    clearTimeout(id);
+  };
+  const starfallMessages = [
+    { db_id: 720, message_id: 0, role: 'assistant', message: '他极其疲惫。', swipe_id: 0, swipes: ['他极其疲惫。'] },
+  ];
+
+  const sandbox = {
+    console,
+    setTimeout: trackedSetTimeout,
+    clearTimeout: trackedClearTimeout,
+    Promise, Date, Math, JSON, Map, Set, WeakMap,
+    Array, Object, String, Number, Boolean, RegExp, Error, BigInt, AbortController, URL, Blob,
+    CSS: { escape: String },
+    structuredClone,
+    innerWidth: 900, innerHeight: 700, screen: { width: 900, height: 700 },
+    document: doc,
+    matchMedia: () => ({ matches: false }),
+    localStorage: makeMemStorage(storageMap),
+    confirm: () => true,
+    tavern_events: {
+      CHAT_CHANGED: 'CHAT_CHANGED', CHAT_LOADED: 'CHAT_LOADED',
+      GENERATION_STARTED: 'GENERATION_STARTED', GENERATION_STOPPED: 'GENERATION_STOPPED',
+      GENERATION_ENDED: 'GENERATION_ENDED', CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      MESSAGE_EDITED: 'MESSAGE_EDITED', MESSAGE_UPDATED: 'MESSAGE_UPDATED', MESSAGE_DELETED: 'MESSAGE_DELETED',
+    },
+    SillyTavern: {
+      chatId: '91',
+      getCurrentChatId: () => '91',
+      getContext: () => ({ name1: 'U', name2: 'C', chatId: '91', characters: [{ name: 'C', avatar: '' }] }),
+    },
+    getLastMessageId: async () => 0,
+    getChatMessagesAsync: async () => structuredClone(starfallMessages),
+    setChatMessages: async () => true,
+    eventOn: () => {},
+    toast: () => {},
+    replaceScriptButtons: () => {},
+    addEventListener: () => {},
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  try {
+    vm.createContext(sandbox);
+    vm.runInContext(bundleCode, sandbox);
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    const inst = sandbox.__TR_STARFALL_INSTANCE__;
+    const settings = inst.controller.settings();
+    settings.activeBodyPresetName = '古风:预设/A';
+    settings.characterRevisionEnabled = true;
+    settings.characterRuleGroups = [{ id: 'cg-1', name: '角色测试组', enabled: true, execution: 'review' }];
+    settings.characterRules = [{
+      id: 'cr-1', kind: 'regex', editorVersion: 1, find: '角色测试词',
+      values: [], remove: true, action: 'delete', enabled: true, execution: 'review',
+      priorityLevel: 2, groupId: 'cg-1',
+    }];
+
+    // 1) Body rules screen: export closes popover menu, exports body rules, and uses sanitized preset filename.
+    inst.ui.screen = 'rules';
+    inst.ui.render();
+    (inst.ui.dialog.querySelector('[data-action="toggle-preset-actions"]') || inst.ui.dialog.querySelector('[data-action="toggle-rules-more"]')).click();
+    assert.ok(inst.ui.openMenu, 'popover menu should be open before clicking export');
+    const bodyExportBtn = inst.ui.dialog.querySelector('[data-action="export-rules"]');
+    assert.ok(bodyExportBtn);
+    bodyExportBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inst.ui.openMenu, null, 'clicking export-rules should close popover menu');
+
+    const exportModal = doc.getElementById('tr-sf-export-modal');
+    assert.ok(exportModal && exportModal.open, 'export modal should open');
+    const bodyExported = JSON.parse(exportModal.querySelector('.tr-sf-export-text').value);
+    assert.equal(bodyExported.rules.length, settings.rules.length);
+    assert.equal(bodyExported.rules.some(r => r.find === '角色测试词'), false);
+    assert.equal(downloads.at(-1)?.download, '古风_预设_A.json');
+    exportModal.querySelector('[data-action="cancel-sf-export"]').click();
+    assert.equal(exportModal.open, false);
+
+    // 2) Character rules screen: export closes popover menu, exports character rules only, and uses character prefix filename.
+    inst.ui.screen = 'character-rules';
+    inst.ui.render();
+    inst.ui.dialog.querySelector('[data-action="toggle-rules-more"]').click();
+    assert.ok(inst.ui.openMenu, 'character rules popover menu should be open before clicking export');
+    const charExportBtn = inst.ui.dialog.querySelector('[data-action="export-rules"]');
+    assert.ok(charExportBtn);
+    charExportBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inst.ui.openMenu, null, 'clicking export-rules in character screen should close popover menu');
+    assert.equal(exportModal.open, true);
+    assert.match(exportModal.querySelector('.tr-meta').textContent, /已导出 1 条规则/);
+    const charExported = JSON.parse(exportModal.querySelector('.tr-sf-export-text').value);
+    assert.equal(charExported.ruleExecution, 'review');
+    assert.equal(charExported.rules.length, 1);
+    assert.equal(charExported.rules[0].find, '角色测试词');
+    assert.deepEqual(charExported.groups.map(g => g.name), ['角色测试组']);
+    assert.match(downloads.at(-1)?.download || '', /^词句修订-角色规则-\d{4}-\d{2}-\d{2}\.json$/);
+    exportModal.querySelector('[data-action="cancel-sf-export"]').click();
+    assert.equal(exportModal.open, false);
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
+});
+
+test('starfall bundle captures event listener errors in collapsible settings error log and clears them', async () => {
+  const built = buildStarfall();
+  const bundleCode = fs.readFileSync(built.jsOut, 'utf8');
+  const doc = createDomStub();
+  const storageMap = new Map();
+  const timers = new Set();
+  const eventHandlers = new Map();
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout: (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; },
+    clearTimeout: id => { timers.delete(id); clearTimeout(id); },
+    Promise, Date, Math, JSON, Map, Set, WeakMap, WeakSet,
+    Array, Object, String, Number, Boolean, RegExp, Error, BigInt, AbortController, URL, Blob,
+    CSS: { escape: String },
+    structuredClone,
+    innerWidth: 900, innerHeight: 700, screen: { width: 900, height: 700 },
+    document: doc,
+    matchMedia: () => ({ matches: false }),
+    localStorage: makeMemStorage(storageMap),
+    confirm: () => true,
+    tavern_events: {
+      CHAT_CHANGED: 'CHAT_CHANGED', CHAT_LOADED: 'CHAT_LOADED',
+      GENERATION_STARTED: 'GENERATION_STARTED', GENERATION_STOPPED: 'GENERATION_STOPPED',
+      GENERATION_ENDED: 'GENERATION_ENDED', CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED', MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      MESSAGE_EDITED: 'MESSAGE_EDITED', MESSAGE_UPDATED: 'MESSAGE_UPDATED', MESSAGE_DELETED: 'MESSAGE_DELETED',
+    },
+    SillyTavern: {
+      chatId: '99',
+      getCurrentChatId: () => '99',
+      getContext: () => ({ name1: 'U', name2: 'C', chatId: '99', characters: [{ name: 'C', avatar: '' }] }),
+    },
+    getLastMessageId: async () => 0,
+    getChatMessagesAsync: async () => [{ db_id: 1, message_id: 0, role: 'assistant', message: '正文测试。', swipe_id: 0, swipes: ['正文测试。'] }],
+    setChatMessages: async () => true,
+    eventOn: (name, fn) => { eventHandlers.set(name, fn); },
+    toast: () => {},
+    replaceScriptButtons: () => {},
+    addEventListener: () => {},
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  try {
+    vm.createContext(sandbox);
+    vm.runInContext(bundleCode, sandbox);
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    const inst = sandbox.__TR_STARFALL_INSTANCE__;
+    // Trigger an error inside the Starfall event queue (eventTail).
+    inst.host.context.eventSource.on('MESSAGE_EDITED', () => { throw new Error('starfall-event-boom'); });
+    eventHandlers.get('MESSAGE_EDITED')?.(0);
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    // Open Settings: error log toggle starts collapsed with no count badge.
+    inst.ui.screen = 'settings';
+    inst.ui.render();
+    const toggle = inst.ui.dialog.querySelector('[data-action="toggle-error-log"]');
+    assert.ok(toggle, 'error log toggle should render in settings');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+
+    // Expand error log panel and verify captured event error.
+    toggle.click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const html = inst.ui.dialog.querySelector('.tr-main').innerHTML;
+    assert.match(html, /starfall\.event/);
+    assert.match(html, /starfall-event-boom/);
+    assert.match(html, /本次运行（1）/);
+
+    // Clear error log inside Starfall UI.
+    const clearBtn = inst.ui.dialog.querySelector('[data-action="clear-error-log"]');
+    assert.ok(clearBtn, 'clear error log button should render');
+    clearBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const afterClear = inst.ui.dialog.querySelector('.tr-main').innerHTML;
+    assert.match(afterClear, /暂无报错记录。/);
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
 });

@@ -5,6 +5,8 @@ import { renderSettingsView } from '../settings-view.js';
 import { stageEdit, changedInput } from '../ui-drafts.js';
 import { RevisionController, KEY } from '../controller.js';
 import { attachMessageButtons, messageIdFromElement } from '../message-buttons.js';
+import { clearErrorLog, getErrorLogSnapshot, initErrorLogSession, recordError } from '../error-log.js';
+import { handleSettingsHistoryClick } from '../ui-settings-history.js';
 // IDs in these DOM doubles are numeric; browsers provide the native CSS API.
 globalThis.CSS ??= { escape: String };
 
@@ -789,4 +791,116 @@ test('per-floor message button reuses auto-applied round instead of wiping rows 
     if (prevMO === undefined) delete globalThis.MutationObserver; else globalThis.MutationObserver = prevMO;
     if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
   }
+});
+
+test('error log section is collapsed by default without count badge and renders collapsible entries when expanded', async () => {
+  const mem = new Map();
+  const prevLSDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: k => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => { mem.set(k, String(v)); },
+      removeItem: k => { mem.delete(k); },
+    },
+  });
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    clearErrorLog();
+    initErrorLogSession({ env: 'sillytavern' });
+    recordError('controller.persistDraft', new Error('save failed'), { httpStatus: 500 });
+    initErrorLogSession({ env: 'sillytavern' });
+    const curErr = new TypeError('runtime crash');
+    recordError('ui.action', curErr, { screen: 'settings' });
+
+    const s = {
+      enabled: true, autoScan: false, historyDetection: true, collapseBlankLines: true,
+      characterRevisionEnabled: true, ruleExecution: 'review',
+      extractEnabled: false, extractTags: [], excludeEnabled: false, excludeRules: [],
+      appearance: 'minimal', theme: 'light', transparency: 100, palette: 'classic', showLauncher: false,
+    };
+    const opts = { legend: () => '', slider: () => '', glyph: () => '<svg></svg>' };
+
+    const collapsedHtml = renderSettingsView(s, { ...opts, errorLog: { open: false, snapshot: getErrorLogSnapshot(), copyFallbackText: '' } });
+    assert.match(collapsedHtml, /data-action="toggle-error-log"[^>]*aria-expanded="false"/);
+    assert.match(collapsedHtml, /<span>报错日志<\/span>/);
+    assert.doesNotMatch(collapsedHtml, /tr-error-log-panel/);
+    assert.doesNotMatch(collapsedHtml, /报错日志\s*\(\d+\)/);
+
+    const expandedHtml = renderSettingsView(s, { ...opts, errorLog: { open: true, snapshot: getErrorLogSnapshot(), copyFallbackText: '' } });
+    assert.match(expandedHtml, /aria-expanded="true"/);
+    assert.match(expandedHtml, /本次运行（1）/);
+    assert.match(expandedHtml, /上次刷新前（1）/);
+    assert.match(expandedHtml, /<details class="tr-error-log-item">/);
+    assert.match(expandedHtml, /runtime crash/);
+    assert.match(expandedHtml, /save failed/);
+
+    // Test toggle, copy (success & fallback), and clear handlers
+    let renderCount = 0;
+    const messages = [];
+    let selected = false;
+    let copiedText = '';
+    const fakeBox = { focus() {}, select() { selected = true; } };
+    const ui = {
+      errorLogOpen: false,
+      errorLogCopyText: '',
+      dialog: { querySelector: sel => sel === '.tr-error-log-copybox' ? fakeBox : null },
+      render() { renderCount++; },
+      say(text) { messages.push(text); },
+    };
+
+    assert.equal(await handleSettingsHistoryClick(ui, { action: 'toggle-error-log' }), true);
+    assert.equal(ui.errorLogOpen, true);
+    assert.equal(renderCount, 1);
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { clipboard: { writeText: async text => { copiedText = text; } } },
+    });
+    assert.equal(await handleSettingsHistoryClick(ui, { action: 'copy-error-log' }), true);
+    assert.match(copiedText, /runtime crash/);
+    assert.match(copiedText, /save failed/);
+    assert.equal(messages.at(-1), '报错日志已复制到剪贴板。');
+
+    // Clipboard failure falls back to readonly copybox
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { clipboard: { writeText: async () => { throw new Error('denied'); } } },
+    });
+    assert.equal(await handleSettingsHistoryClick(ui, { action: 'copy-error-log' }), true);
+    assert.match(ui.errorLogCopyText, /runtime crash/);
+    assert.equal(selected, true);
+    assert.equal(messages.at(-1), '已选中全部日志，请按 Ctrl+C 复制。');
+
+    // Clear removes all entries and resets fallback text
+    assert.equal(await handleSettingsHistoryClick(ui, { action: 'clear-error-log' }), true);
+    assert.equal(ui.errorLogCopyText, '');
+    assert.equal(getErrorLogSnapshot().totalCount, 0);
+    assert.equal(messages.at(-1), '已清空报错日志。');
+  } finally {
+    if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    else delete globalThis.navigator;
+    clearErrorLog();
+    if (prevLSDesc) Object.defineProperty(globalThis, 'localStorage', prevLSDesc);
+    else delete globalThis.localStorage;
+  }
+});
+
+test('ui.run ignores plain validation errors and logs unexpected runtime errors', async () => {
+  clearErrorLog();
+  initErrorLogSession({ env: 'sillytavern' });
+  const said = [];
+  const ui = Object.assign(Object.create(RevisionUI.prototype), {
+    screen: 'rules',
+    say(text, isError) { said.push({ text, isError }); },
+  });
+  await ui.run(() => { throw new Error('规则名不能为空。'); });
+  assert.equal(getErrorLogSnapshot().totalCount, 0);
+  assert.deepEqual(said.at(-1), { text: '规则名不能为空。', isError: true });
+
+  await ui.run(() => { throw new TypeError('cannot read property'); });
+  assert.equal(getErrorLogSnapshot().totalCount, 1);
+  assert.equal(getErrorLogSnapshot().current.entries[0].name, 'TypeError');
+  assert.equal(getErrorLogSnapshot().current.entries[0].source, 'ui.action');
+  clearErrorLog();
 });
